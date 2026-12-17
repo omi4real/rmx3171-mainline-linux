@@ -37,10 +37,10 @@ jobs:
             git
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-${{ github.sha }}
+          key: ccache-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-
             ccache-rmx3171-
@@ -83,6 +83,13 @@ jobs:
             Image.gz mediatek/mt6769z-realme-rmx3171.dtb modules
           ccache -s
 
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Build MediaTek CONSYS external modules (mt6768-mainline/connsys)
         run: |
           rm -rf ../connsys
@@ -91,8 +98,8 @@ jobs:
           git -C ../connsys remote add origin https://github.com/mt6768-mainline/connsys.git
           git -C ../connsys fetch --depth=1 origin 25fde1bf90bbce0c18d02ebe243aa1895aab9030
           git -C ../connsys checkout FETCH_HEAD
-          sed -i 's/-Wno-macro-redefined//g' ../connsys/gnss/Kbuild ../connsys/wlan/Kbuild
-          sed -i 's/-Werror//g' ../connsys/connectivity/common/Kbuild
+          find ../connsys -type f \( -name 'Kbuild*' -o -name 'Makefile*' -o -name '*.mk' \) \
+            -exec sed -i 's/-Wno-macro-redefined//g; s/-Werror//g' {} +
           export CCACHE_DIR="$HOME/.cache/ccache"
           make -C "$PWD" M="$(realpath ../connsys)" -j$(nproc) \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
