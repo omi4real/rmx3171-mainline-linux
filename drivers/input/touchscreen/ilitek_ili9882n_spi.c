@@ -190,7 +190,9 @@ static int ili_spi_xfer_raw(struct ili9882n_ts *ts, const u8 *txbuf, unsigned in
 			return ret;
 
 		if (!ice && ts->spi_rx[1] != ILI_SPI_ACK) {
-			dev_dbg(ts->dev, "SPI ACK mismatch: rx[1]=0x%02x\n", ts->spi_rx[1]);
+			dev_info_ratelimited(ts->dev, "SPI ACK mismatch: rx=%02x %02x %02x %02x\n",
+					     ts->spi_rx[0], ts->spi_rx[1], ts->spi_rx[2],
+					     ts->spi_rx[3]);
 			return -EAGAIN;
 		}
 
@@ -210,19 +212,6 @@ static int ili_spi_xfer_raw(struct ili9882n_ts *ts, const u8 *txbuf, unsigned in
 	return spi_sync(ts->spi, &msg);
 }
 
-static int ili_spi_pll_wakeup(struct ili9882n_ts *ts)
-{
-	u8 buf[12] = { ILI_SPI_WRITE, 0x00, 0x09 };
-	int ret;
-
-	memset(&buf[3], ILI_SPI_ACK, 9);
-	ret = ili_spi_xfer_raw(ts, buf, sizeof(buf), NULL, 0);
-	if (ret)
-		return ret;
-	mdelay(1);
-	return 0;
-}
-
 static int ili_spi_wrapper(struct ili9882n_ts *ts, const u8 *txbuf, u32 wlen,
 			   u8 *rxbuf, u32 rlen, bool wait_irq)
 {
@@ -236,12 +225,6 @@ static int ili_spi_wrapper(struct ili9882n_ts *ts, const u8 *txbuf, u32 wlen,
 		atomic_set(&ts->cmd_int_wait, 1);
 
 	if (wlen > 0) {
-		if (!ice) {
-			ret = ili_spi_pll_wakeup(ts);
-			if (ret)
-				goto err_clear_wait;
-		}
-
 		if (wlen > sizeof(wdata) - 3) {
 			ret = -EINVAL;
 			goto err_clear_wait;
@@ -639,13 +622,16 @@ static int ili_upload_firmware(struct ili9882n_ts *ts)
 		goto out_exit_ice;
 	}
 
-	dev_info(ts->dev, "ILI chip PID raw=0x%08x (ID=0x%04x)\n",
-		 ts->chip_pid, (u16)(ts->chip_pid >> 16));
-	if ((ts->chip_pid >> 16) != 0x9882) {
-		dev_err(ts->dev, "unexpected chip ID 0x%04x (expected 0x9882)\n",
-			(u16)(ts->chip_pid >> 16));
-		ret = -ENODEV;
-		goto out_exit_ice;
+	{
+		u16 chip_id = ts->chip_pid >> 16;
+
+		dev_info(ts->dev, "ILI chip PID raw=0x%08x (ID=0x%04x)\n", ts->chip_pid, chip_id);
+		if (chip_id != 0x9881 && chip_id != 0x9882) {
+			dev_err(ts->dev, "unexpected chip ID 0x%04x (expected 0x9881/0x9882)\n",
+				chip_id);
+			ret = -ENODEV;
+			goto out_exit_ice;
+		}
 	}
 
 	for (i = 0; i < ARRAY_SIZE(ap_blocks); i++) {
@@ -723,6 +709,25 @@ static int ili_send_pre_and_read(struct ili9882n_ts *ts, u8 cmd_byte, u8 *rxbuf,
 	return -EIO;
 }
 
+static int ili_check_spi_ack(struct ili9882n_ts *ts)
+{
+	u8 tx = ILI_SPI_WRITE;
+	u8 rx = 0;
+	int attempt, ret = -EIO;
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		ret = ili_spi_xfer_raw(ts, &tx, 1, &rx, 1);
+		if (ret == 0) {
+			dev_info(ts->dev, "Normal-mode SPI ACK OK (0x%02x)\n", ts->spi_rx[1]);
+			return 0;
+		}
+		msleep(10);
+	}
+
+	dev_warn(ts->dev, "Normal-mode SPI ACK failed after retries: %d\n", ret);
+	return ret;
+}
+
 static void ili_query_live_info(struct ili9882n_ts *ts)
 {
 	u8 buf[16] = { };
@@ -750,12 +755,21 @@ static void ili_query_live_info(struct ili9882n_ts *ts)
 	if (!ili_send_pre_and_read(ts, ILI_CMD_GET_PROTO_VER, buf, 4, true)) {
 		ts->proto_ver = (buf[1] << 16) | (buf[2] << 8) | buf[3];
 		dev_info(ts->dev, "Protocol version = %u.%u.%u\n", buf[1], buf[2], buf[3]);
+	} else {
+		ts->proto_ver = (ts->fw_info[72] << 16) | (ts->fw_info[73] << 8) | ts->fw_info[74];
+		dev_info(ts->dev, "Protocol version (HEX) = %u.%u.%u\n",
+			 ts->fw_info[72], ts->fw_info[73], ts->fw_info[74]);
 	}
 
 	if (!ili_send_pre_and_read(ts, ILI_CMD_GET_FW_VER, buf, 9, true)) {
 		ts->fw_ver = (buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4];
 		dev_info(ts->dev, "Firmware version = %u.%u.%u.%u (MP %u.%u.%u.%u)\n",
 			 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8]);
+	} else {
+		ts->fw_ver = (ts->fw_info[48] << 24) | (ts->fw_info[49] << 16) |
+			     (ts->fw_info[50] << 8) | ts->fw_info[51];
+		dev_info(ts->dev, "Firmware version (HEX) = %u.%u.%u.%u\n",
+			 ts->fw_info[48], ts->fw_info[49], ts->fw_info[50], ts->fw_info[51]);
 	}
 
 	if (!ili_send_pre_and_read(ts, ILI_CMD_GET_TP_INFO, buf, 14, true)) {
@@ -764,6 +778,13 @@ static void ili_query_live_info(struct ili9882n_ts *ts)
 		ts->xch = buf[7];
 		ts->ych = buf[8];
 		dev_info(ts->dev, "TP info: max_x=%u max_y=%u xch=%u ych=%u\n",
+			 ts->max_x, ts->max_y, ts->xch, ts->ych);
+	} else {
+		ts->max_x = (ts->fw_info[9] << 8) | ts->fw_info[8];
+		ts->max_y = (ts->fw_info[11] << 8) | ts->fw_info[10];
+		ts->xch = ts->fw_info[12];
+		ts->ych = ts->fw_info[14];
+		dev_info(ts->dev, "TP info (HEX): max_x=%u max_y=%u xch=%u ych=%u\n",
 			 ts->max_x, ts->max_y, ts->xch, ts->ych);
 	}
 
@@ -873,6 +894,9 @@ static irqreturn_t ili9882n_irq_handler(int irq, void *dev_id)
 			else
 				dev_dbg(ts->dev, "packet checksum error calc=0x%02x pkt=0x%02x\n",
 					expected_csum, pkt[rlen - 1]);
+		} else if (ret == 0) {
+			dev_info_ratelimited(ts->dev, "unexpected touch pkt=%02x %02x %02x %02x\n",
+					     pkt[0], pkt[1], pkt[2], pkt[3]);
 		}
 	}
 	mutex_unlock(&ts->lock);
@@ -918,14 +942,27 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 
 	spi->mode = SPI_MODE_0;
 	spi->bits_per_word = 8;
-	if (!spi->max_speed_hz)
-		spi->max_speed_hz = 9600000;
+	spi->max_speed_hz = min_t(u32, spi->max_speed_hz ? spi->max_speed_hz : 4000000, 4000000);
+	if (!spi->cs_setup.value) {
+		spi->cs_setup.value = 300;
+		spi->cs_setup.unit = SPI_DELAY_UNIT_NSECS;
+	}
+	if (!spi->cs_hold.value) {
+		spi->cs_hold.value = 300;
+		spi->cs_hold.unit = SPI_DELAY_UNIT_NSECS;
+	}
+	if (!spi->cs_inactive.value) {
+		spi->cs_inactive.value = 300;
+		spi->cs_inactive.unit = SPI_DELAY_UNIT_NSECS;
+	}
 	ret = spi_setup(spi);
 	if (ret)
 		return dev_err_probe(&spi->dev, ret, "spi_setup failed\n");
 
 	mutex_lock(&ts->lock);
 	ret = ili_upload_firmware(ts);
+	if (!ret)
+		ili_check_spi_ack(ts);
 	mutex_unlock(&ts->lock);
 	if (ret)
 		return dev_err_probe(&spi->dev, ret, "ILI9882N firmware download failed\n");
