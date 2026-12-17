@@ -1,0 +1,317 @@
+#these lo-res ones are from modedb
+#won't work on IGA2
+
+mode "320x200-70"
+#D: 12.59MHz, H: 31.47kHz, V:70Hz
+geometry 320 200 320 200 32
+timings 79440 24 8 20 4 48 1 double true endmode
+mode "320x240-60"
+#D: 12.59MHz, H: 31.47kHz, V:60Hz
+geometry 320 240 320 240 32
+timings 79440 24 8 16 5 48 1 double true endmode
+mode "320x240-72"
+#D: 15.75MHz, H: 39.38kHz, V:72Hz
+geometry 320 240 320 240 32
+timings 63492 24 8 16 4 48 2 double true endmode
+mode "400x300-56"
+#D: 18.00MHz, H: 35.16kHz, V:56Hz
+geometry 400 300 400 300 32
+timings 55555 64 16 10 1 32 1 double true endmode
+mode "400x300-60"
+#D: 20.00MHz, H: 37.88kHz, V:60Hz
+geometry 400 300 400 300 32
+timings 50000 48 16 11 1 64 2 double true endmode
+mode "400x300-72"
+#D: 25.00MHz, H: 48.08kHz, V:72Hz
+geometry 400 300 400 300 32
+timings 40000 32 24 11 19 64 3 double true endmode
+mode "480x300-56"
+#D: 21.66MHz, H: 35.16kHz, V:56Hz
+geometry 480 300 480 300 32
+timings 46176 80 16 10 1 40 1 double true endmode
+mode "480x300-60"
+#D: 23.89MHz, H: 37.80kHz, V:60Hz
+geometry 480 300 480 300 32
+timings 41858 56 16 11 1 80 2 double true endmode
+mode "480x300-63"
+#D: 25.00MHz, H: 39.56kHz, V:63Hz
+geometry 480 300 480 300 32
+timings 40000 56 16 11 1 80 2 double true endmode
+mode "480x300-72"
+#D: 29.95MHz, H: 48.00kHz, V:72Hz
+geometry 480 300 480 300 32
+timings 33386 40 24 11 19 80 3 double true endmode
+mode "512x384-60"
+#D: 32.50MHz, H: 48.36kHz, V:60Hz
+geometry 512 384 512 384 32
+timings 30769 80 16 15 1 64 3 double true endmode
+mode "512x384-78"
+#D: 20.16MHz, H: 31.50kHz, V:78Hz
+geometry 512 384 512 384 32
+timings 49603 48 16 16 1 64 3 endmode
+mode "512x384-85"
+#D: 22.00MHz, H: 34.38kHz, V:85Hz
+geometry 512 384 512 384 32
+timings 45454 48 16 16 1 64 3 endmode
+mode "640x240-60"
+#D: 25.20MHz, H: 31.50kHz, V:60Hz
+geometry 640 240 640 240 32
+timings 39682 48 16 16 5 96 1 double true endmode
+
+
+#
+#
+#   These data are based on the CRTC parameters in
+#
+#       VIA Integration Graphics Chip
+#       (C) 2004 VIA Technologies Inc.
+#
+
+mode "480x640-60"
+#D: 24.82MHz, H: 39.78kHz, V:60Hz
+geometry 480 640 480 640 32
+timings 40285 72 24 19 1 48 3 vsync high endmode
+mode "640x480-60"
+#D: 25.20MHz, H: 31.50kHz, V:60Hz
+geometry 640 480 640 480 32
+timings 39682 48 16 33 10 96 2 endmode
+mode "640x480-75"
+#D: 31.50MHz, H: 37.50kHz, V:75Hz
+geometry 640 480 640 480 32
+timings 31746 120 16 16 1 64 3 endmode
+mode "640x480-85"
+#D: 36.00MHz, H: 43.27kHz, V:85Hz
+geometry 640 480 640 480 32
+timings 27780 80 56 25 1 56 3 endmode
+mode "640x480-100"
+#D: 43.16MHz, H: 50.90kHz, V:100Hz
+geometry 640 480 640 480 32
+timings 23167 104 40 25 1 64 3 vsync high endmode
+mode "640x480-120"
+#D: 52.41MHz, H: 61.80kHz, V:120Hz
+geometry 640 480 640 480 32
+timings 19081 104 40 31 1 64 3 vsync high endmode
+mode "720x480-60"
+#D: 26.72MHz, H: 29.82kHz, V:60Hz
+geometry 720 480 720 480 32
+timings 37426 88 16 13 1 72 3 vsync high endmode
+mode "720x576-60"
+#D: 32.67MHz, H: 35.82kHz, V:60Hz
+geometry 720 576 720 576 32
+timings 30611 96 24 17 1 72 3 vsync high endmode
+mode "800x600-60"
+#D: 39.79MHz, H: 37.68kHz, V:60Hz
+geometry 800 600 800 600 32
+timings 25131 88 40 23 1 128 4 hsync high vsync high endmode
+mode "800x600-75"
+#D: 49.50MHz, H: 46.88kHz, V:75Hz
+geometry 800 600 800 600 32
+timings 20202 160 16 21 1 80 3 hsync high vsync high endmode
+mode "800x600-85"
+#D: 56.21MHz, H: 53.64kHz, V:85Hz
+geometry 800 600 800 600 32
+timings 17790 152 32 27 1 64 3 hsync high vsync high endmode
+mode "800x600-100"
+#D: 68.18MHz, H: 63.60kHz, V:100Hz
+geometry 800 600 800 600 32
+timings 14667 136 48 32 1 88 3 vsync high endmode
+mode "800x600-120"
+#D: 83.96MHz, H: 77.17kHz, V:120Hz
+geometry 800 600 800 600 32
+timings 11911 144 56 39 1 88 3 vsync high endmode
+mode "800x480-60"
+#D: 29.76MHz, H: 30.00kHz, V:60Hz
+geometry 800 480 800 480 32
+timings 33602 96 24 10 3 72 7 vsync high endmode
+mode "848x480-60"
+#D: 31.68MHz, H: 30.00kHz, V:60Hz
+geometry 848 480 848 480 32
+timings 31565 104 24 12 3 80 5 vsync high endmode
+mode "856x480-60"
+#D: 31.73MHz, H: 29.82kHz, V:60Hz
+geometry 856 480 856 480 32
+timings 31517 104 16 13 1 88 3 vsync high endmode
+mode "1024x512-60"
+#D: 41.29MHz, H: 31.86kHz, V:60Hz
+geometry 1024 512 1024 512 32
+timings 24218 136 32 15 1 104 3 vsync high endmode
+mode "1024x600-60"
+#D: 49.50MHz, H: 36.83kHz, V:60Hz
+geometry 1024 600 1024 600 32
+timings 20202 112 88 10 1 120 3 vsync high endmode
+mode "1024x768-60"
+#D: 65.00MHz, H: 48.36kHz, V:60Hz
+geometry 1024 768 1024 768 32
+timings 15385 160 24 29 3 136 6 endmode
+mode "1024x768-75"
+#D: 78.72MHz, H: 60.00kHz, V:75Hz
+geometry 1024 768 1024 768 32
+timings 12703 176 16 28 1 96 3 hsync high vsync high endmode
+mode "1024x768-85"
+#D: 94.51MHz, H: 68.68kHz, V:85Hz
+geometry 1024 768 1024 768 32
+timings 10581 208 48 36 1 96 3 hsync high vsync high endmode
+mode "1024x768-100"
+#D: 113.31MHz, H: 81.40kHz, V:100Hz
+geometry 1024 768 1024 768 32
+timings 8825 184 72 42 1 112 3 vsync high endmode
+mode "1152x864-75"
+#D: 108.00MHz, H: 67.50kHz, V:75Hz
+geometry 1152 864 1152 864 32
+timings 9259 256 64 32 1 128 3 hsync high vsync high endmode
+mode "1280x768-60"
+#D: 80.14MHz, H: 47.70kHz, V:60Hz
+geometry 1280 768 1280 768 32
+timings 12478 200 64 23 1 136 3 vsync high endmode
+mode "1280x768-50"
+#D: 65.18MHz, H: 39.55kHz, V:50Hz
+geometry 1280 768 1280 768 32
+timings 15342 184 56 19 1 128 3 vsync high endmode
+mode "960x600-60"
+#D: 45.53MHz, H: 37.44kHz, V:60Hz
+geometry 960 600 960 600 32
+timings 21964 128 32 15 3 96 6 vsync high endmode
+mode "1000x600-60"
+#D: 48.07MHz, H: 37.32kHz, V:60Hz
+geometry 1000 600 1000 600 32
+timings 20803 144 40 18 1 104 3 vsync high endmode
+mode "1024x576-60"
+#D: 47.00MHz, H: 35.82kHz, V:60Hz
+geometry 1024 576 1024 576 32
+timings 21278 144 40 17 1 104 3 vsync high endmode
+mode "1088x612-60"
+#D: 53.12MHz, H: 38.16kHz, V:60Hz
+geometry 1088 612 1088 612 32
+timings 18825 152 48 16 3 104 5 vsync high endmode
+mode "1152x720-60"
+#D: 66.78MHz, H: 44.88kHz, V:60Hz
+geometry 1152 720 1152 720 32
+timings 14974 168 56 19 3 112 6 vsync high endmode
+mode "1200x720-60"
+#D: 70.19MHz, H: 44.76kHz, V:60Hz
+geometry 1200 720 1200 720 32
+timings 14248 184 56 22 1 128 3 vsync high endmode
+mode "1200x900-49"
+#D: 56.49MHz, H: 44.69kHz, V:49Hz
+geometry 1200 900 1200 900 32
+timings 17703 21 11 1 1 32 10 hsync high vsync high endmode
+mode "1280x600-60"
+#D: 61.50MHz, H: 37.32kHz, V:60Hz
+geometry 1280 600 1280 600 32
+timings 16259 184 56 18 1 128 3 vsync high endmode
+mode "1280x800-60"
+#D: 83.77MHz, H: 49.86kHz, V:60Hz
+geometry 1280 800 1280 800 32
+timings 11938 200 72 22 3 128 6 vsync high endmode
+mode "1280x960-60"
+#D: 108.00MHz, H: 60.00kHz, V:60Hz
+geometry 1280 960 1280 960 32
+timings 9259 312 96 36 1 112 3 hsync high vsync high endmode
+mode "1280x1024-60"
+#D: 107.97MHz, H: 63.96kHz, V:60Hz
+geometry 1280 1024 1280 1024 32
+timings 9262 248 48 38 1 112 3 hsync high vsync high endmode
+mode "1280x1024-75"
+#D: 134.97MHz, H: 79.96kHz, V:75Hz
+geometry 1280 1024 1280 1024 32
+timings 7409 248 16 38 1 144 3 hsync high vsync high endmode
+mode "1280x1024-85"
+#D: 157.46MHz, H: 91.12kHz, V:85Hz
+geometry 1280 1024 1280 1024 32
+timings 6351 224 64 44 1 160 3 hsync high vsync high endmode
+mode "1360x768-60"
+#D: 85.04MHz, H: 47.88kHz, V:60Hz
+geometry 1360 768 1360 768 32
+timings 11759 208 72 22 3 136 5 hsync high vsync high endmode
+mode "1368x768-50"
+#D: 69.93MHz, H: 39.55kHz, V:50Hz
+geometry 1368 768 1368 768 32
+timings 14301 200 56 19 1 144 3 vsync high endmode
+mode "1368x768-60"
+#D: 85.87MHz, H: 47.70kHz, V:60Hz
+geometry 1368 768 1368 768 32
+timings 11646 216 72 23 1 144 3 vsync high endmode
+mode "1440x900-60"
+#D: 106.70MHz, H: 56.04kHz, V:60Hz
+geometry 1440 900 1440 900 32
+timings 9372 232 80 25 3 152 6 vsync high endmode
+mode "1440x900-75"
+#D: 136.78MHz, H: 70.65kHz, V:75Hz
+geometry 1440 900 1440 900 32
+timings 7311 248 96 33 3 152 6 vsync high endmode
+mode "1440x1050-60"
+#D: 125.11MHz, H: 64.62kHz, V:60Hz
+geometry 1440 1050 1440 1050 32
+timings 7993 248 96 33 1 152 3 vsync high endmode
+mode "1600x900-60"
+#D: 118.36MHz, H: 56.04kHz, V:60Hz
+geometry 1600 900 1600 900 32
+timings 8449 256 88 26 3 168 5 vsync high endmode
+mode "1600x1024-60"
+#D: 136.37MHz, H: 63.61kHz, V:60Hz
+geometry 1600 1024 1600 1024 32
+timings 7333 272 104 32 1 168 3 vsync high endmode
+mode "1600x1200-60"
+#D: 162.02MHz, H: 75.01kHz, V:60Hz
+geometry 1600 1200 1600 1200 32
+timings 6172 304 64 46 1 192 3 hsync high vsync high endmode
+mode "1600x1200-75"
+#D: 202.51MHz, H: 93.76kHz, V:75Hz
+geometry 1600 1200 1600 1200 32
+timings 4938 304 64 46 1 192 3 hsync high vsync high endmode
+mode "1680x1050-60"
+#D: 146.37MHz, H: 65.34kHz, V:60Hz
+geometry 1680 1050 1680 1050 32
+timings 6832 280 104 30 3 176 6 endmode
+mode "1680x1050-75"
+#D: 187.30MHz, H: 82.44kHz, V:75Hz
+geometry 1680 1050 1680 1050 32
+timings 5339 296 120 40 3 176 6 vsync high endmode
+mode "1792x1344-60"
+#D: 204.79MHz, H: 83.66kHz, V:60Hz
+geometry 1792 1344 1792 1344 32
+timings 4883 328 128 46 1 200 3 vsync high endmode
+mode "1856x1392-60"
+#D: 218.29MHz, H: 86.35kHz, V:60Hz
+geometry 1856 1392 1856 1392 32
+timings 4581 352 96 43 1 224 3 vsync high endmode
+mode "1920x1440-60"
+#D: 234.03MHz, H: 90.01kHz, V:60Hz
+geometry 1920 1440 1920 1440 32
+timings 4273 344 128 56 1 208 3 vsync high endmode
+mode "1920x1440-75"
+#D: 297.00MHz, H: 112.50kHz, V:75Hz
+geometry 1920 1440 1920 1440 32
+timings 3367 352 144 56 1 224 3 vsync high endmode
+mode "2048x1536-60"
+#D: 267.52MHz, H: 95.54kHz, V:60Hz
+geometry 2048 1536 2048 1536 32
+timings 3738 376 152 49 3 224 4 vsync high endmode
+mode "1280x720-60"
+#D: 74.16MHz, H: 45.00kHz, V:60Hz
+geometry 1280 720 1280 720 32
+timings 13484 216 112 20 5 40 5 vsync high endmode
+mode "1280x720-50"
+#D: 60.47MHz, H: 37.05kHz, V:50Hz
+geometry 1280 720 1280 720 32
+timings 16538 176 48 17 1 128 3 vsync high endmode
+mode "1920x1080-60"
+#D: 173.13MHz, H: 67.21kHz, V:60Hz
+geometry 1920 1080 1920 1080 32
+timings 5776 328 128 32 3 200 5 vsync high endmode
+mode "1920x1080-50"
+#D: 141.50MHz, H: 55.62kHz, V:50Hz
+geometry 1920 1080 1920 1080 32
+timings 7067 312 112 26 3 200 5 vsync high endmode
+mode "1920x1200-60"
+#D: 193.65MHz, H: 74.71kHz, V:60Hz
+geometry 1920 1200 1920 1200 32
+timings 5164 336 136 36 3 200 6 vsync high endmode
+mode "1400x1050-60"
+#D: 121.80MHz, H: 65.34kHz, V:60Hz
+geometry 1400 1050 1400 1050 32
+timings 8210 232 88 32 3 144 4 vsync high endmode
+mode "1400x1050-75"
+#D: 156.30MHz, H: 82.44kHz, V:75Hz
+geometry 1400 1050 1400 1050 32
+timings 6398 248 104 42 3 144 4 vsync high endmode
