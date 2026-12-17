@@ -98,6 +98,7 @@ jobs:
           git -C ../connsys remote add origin https://github.com/mt6768-mainline/connsys.git
           git -C ../connsys fetch --depth=1 origin 25fde1bf90bbce0c18d02ebe243aa1895aab9030
           git -C ../connsys checkout FETCH_HEAD
+          git -C ../connsys apply "$PWD/patches/connsys-rmx3171.patch"
           find ../connsys -type f \( -name 'Kbuild*' -o -name 'Makefile*' -o -name '*.mk' \) \
             -exec sed -i 's/-Wno-macro-redefined//g; s/-Werror//g' {} +
           export CCACHE_DIR="$HOME/.cache/ccache"

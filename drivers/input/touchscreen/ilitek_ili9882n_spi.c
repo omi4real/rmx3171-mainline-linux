@@ -75,6 +75,11 @@
 #define ILI_DEFAULT_HEIGHT		1600
 #define ILI_DEFAULT_FW			"tp/206AC/txd_ili9882n.bin"
 
+static bool query_live_info;
+module_param(query_live_info, bool, 0444);
+MODULE_PARM_DESC(query_live_info,
+		 "Query live SPI info commands during probe instead of HEX fw_info");
+
 enum ili_fw_block {
 	ILI_BLK_AP = 1,
 	ILI_BLK_DATA = 2,
@@ -103,6 +108,7 @@ struct ili9882n_ts {
 	atomic_t ice_mode;
 	atomic_t cmd_int_wait;
 	bool report_enabled;
+	unsigned int dbg_irqs_left;
 
 	u8 *spi_tx;
 	u8 *spi_rx;
@@ -190,9 +196,9 @@ static int ili_spi_xfer_raw(struct ili9882n_ts *ts, const u8 *txbuf, unsigned in
 			return ret;
 
 		if (!ice && ts->spi_rx[1] != ILI_SPI_ACK) {
-			dev_info_ratelimited(ts->dev, "SPI ACK mismatch: rx=%02x %02x %02x %02x\n",
-					     ts->spi_rx[0], ts->spi_rx[1], ts->spi_rx[2],
-					     ts->spi_rx[3]);
+			dev_info_ratelimited(ts->dev, "SPI ACK mismatch (len=%u): rx=%*ph\n",
+					     duplex_len, (int)min_t(unsigned int, duplex_len, 16),
+					     ts->spi_rx);
 			return -EAGAIN;
 		}
 
@@ -741,6 +747,28 @@ static void ili_query_live_info(struct ili9882n_ts *ts)
 	ts->res_mode = ILI_POS_LOW_RES;
 	ts->cust_type = ILI_CUST_TYPE_OFF;
 
+	if (!query_live_info) {
+		ts->core_ver = (ts->fw_info[68] << 24) | (ts->fw_info[69] << 16) |
+			       (ts->fw_info[70] << 8) | ts->fw_info[71];
+		ts->proto_ver = (ts->fw_info[72] << 16) | (ts->fw_info[73] << 8) | ts->fw_info[74];
+		ts->fw_ver = (ts->fw_info[48] << 24) | (ts->fw_info[49] << 16) |
+			     (ts->fw_info[50] << 8) | ts->fw_info[51];
+		ts->max_x = (ts->fw_info[9] << 8) | ts->fw_info[8];
+		ts->max_y = (ts->fw_info[11] << 8) | ts->fw_info[10];
+		ts->xch = ts->fw_info[12];
+		ts->ych = ts->fw_info[14];
+		ts->trans_xy = false;
+		ts->demo_pkt_len = ILI_PKT_DEMO_LEN;
+		dev_info(ts->dev,
+			 "HEX info: core=%u.%u.%u.%u proto=%u.%u.%u fw=%u.%u.%u.%u tp=%ux%u ch=%ux%u panel=%ux%u pkt_len=%u\n",
+			 ts->fw_info[68], ts->fw_info[69], ts->fw_info[70], ts->fw_info[71],
+			 ts->fw_info[72], ts->fw_info[73], ts->fw_info[74],
+			 ts->fw_info[48], ts->fw_info[49], ts->fw_info[50], ts->fw_info[51],
+			 ts->max_x, ts->max_y, ts->xch, ts->ych,
+			 ts->panel_w, ts->panel_h, ts->demo_pkt_len);
+		return;
+	}
+
 	if (!ili_send_pre_and_read(ts, ILI_CMD_GET_CORE_VER_NEW, buf, 6, true)) {
 		ts->core_ver = (buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4];
 		dev_info(ts->dev, "Core version = %u.%u.%u.%u\n",
@@ -887,13 +915,23 @@ static irqreturn_t ili9882n_irq_handler(int irq, void *dev_id)
 	rlen = min_t(u32, ts->demo_pkt_len, sizeof(pkt));
 	if (rlen > 0) {
 		ret = ili_spi_wrapper(ts, NULL, 0, pkt, rlen, false);
+		if (ts->dbg_irqs_left > 0) {
+			ts->dbg_irqs_left--;
+			if (ret == 0)
+				dev_info(ts->dev, "IRQ #%u: ret=0 pkt[0..15]=%*ph\n",
+					 20 - ts->dbg_irqs_left, (int)min_t(u32, rlen, 16), pkt);
+			else
+				dev_info(ts->dev, "IRQ #%u: spi ret=%d raw[0..15]=%*ph\n",
+					 20 - ts->dbg_irqs_left, ret, 16, ts->spi_rx);
+		}
 		if (ret == 0 && pkt[0] == ILI_PKT_DEMO_ID) {
 			expected_csum = ili_calc_pkt_checksum(pkt, rlen - 1);
 			if (expected_csum == pkt[rlen - 1])
 				ili_report_demo_packet(ts, pkt);
 			else
-				dev_dbg(ts->dev, "packet checksum error calc=0x%02x pkt=0x%02x\n",
-					expected_csum, pkt[rlen - 1]);
+				dev_info_ratelimited(ts->dev,
+						     "packet checksum error calc=0x%02x pkt=0x%02x\n",
+						     expected_csum, pkt[rlen - 1]);
 		} else if (ret == 0) {
 			dev_info_ratelimited(ts->dev, "unexpected touch pkt=%02x %02x %02x %02x\n",
 					     pkt[0], pkt[1], pkt[2], pkt[3]);
@@ -921,6 +959,7 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 
 	ts->spi = spi;
 	ts->dev = &spi->dev;
+	ts->dbg_irqs_left = 20;
 	spi_set_drvdata(spi, ts);
 
 	mutex_init(&ts->lock);
@@ -961,7 +1000,7 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 
 	mutex_lock(&ts->lock);
 	ret = ili_upload_firmware(ts);
-	if (!ret)
+	if (!ret && query_live_info)
 		ili_check_spi_ack(ts);
 	mutex_unlock(&ts->lock);
 	if (ret)
