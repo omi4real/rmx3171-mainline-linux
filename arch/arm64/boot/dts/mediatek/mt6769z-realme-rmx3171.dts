@@ -185,6 +185,22 @@
 			reg = <1 0x3ffff000 0 0x1000>;
 			no-map;
 		};
+
+		/* MediaTek CONSYS WMT and Wi-Fi shared DMA pools (16 MiB aligned for EMI MPU) */
+		wmt_reserved: consys-reserved {
+			no-map;
+			size = <0 0x400000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+		};
+
+		wifi_reserved: wifi-reserved {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0 0x410000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+		};
 	};
 
 	thermal-zones {
@@ -840,6 +856,36 @@
 		};
 	};
 
+	spi2_pins: spi2-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO25__FUNC_SPI2_CSB>,
+				 <PINMUX_GPIO26__FUNC_SPI2_MO>,
+				 <PINMUX_GPIO27__FUNC_SPI2_CLK>;
+			drive-strength = <4>;
+			bias-disable;
+		};
+
+		pins-mi {
+			pinmux = <PINMUX_GPIO28__FUNC_SPI2_MI>;
+			drive-strength = <4>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	touch_pins: touch-pins {
+		pins-int {
+			pinmux = <PINMUX_GPIO1__FUNC_GPIO1>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		pins-rst {
+			pinmux = <PINMUX_GPIO23__FUNC_GPIO23>;
+			bias-disable;
+		};
+	};
+
 	typec_pins: typec-pins {
 		pins-int {
 			pinmux = <PINMUX_GPIO41__FUNC_GPIO41>;
@@ -870,12 +916,84 @@
 	pinctrl-names = "default";
 };
 
-/*
- * TODO: Touchscreen on &spi2 (GPIO25..28):
- * - Ilitek ILI9882N SPI TDDI (spi2.0, 9.6 MHz, IRQ GPIO1, TP Reset GPIO23,
- *   Global/LCM Reset GPIO45). Needs SPI TDDI driver (upstream ilitek,ili9882t
- *   is I2C-HID only).
- */
+/* Ilitek ILI9882N SPI TDDI touchscreen (TP-only reset on GPIO23; keep GPIO45 untouched) */
+&spi2 {
+	pinctrl-0 = <&spi2_pins>;
+	pinctrl-names = "default";
+	mediatek,pad-select = <0>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "ilitek,ili9882n-spi";
+		reg = <0>;
+		pinctrl-0 = <&touch_pins>;
+		pinctrl-names = "default";
+		spi-max-frequency = <9600000>;
+		firmware-name = "tp/206AC/txd_ili9882n.bin";
+		interrupts-extended = <&pio 1 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio 23 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <720>;
+		touchscreen-size-y = <1600>;
+	};
+};
+
+&spm {
+	power-domain@MT6768_POWER_DOMAIN_CONN {
+		reg = <MT6768_POWER_DOMAIN_CONN>;
+		clocks = <&topckgen CLK_TOP_MD2_32K>,
+			 <&topckgen CLK_TOP_MD2_26M>,
+			 <&infracfg_ao CLK_INFRA_PMIC_CONN>;
+		clock-names = "conn", "conn1", "pmic";
+	};
+};
+
+&{/soc} {
+	btif: btif@1100c000 {
+		compatible = "mediatek,btif";
+		reg = <0 0x1100c000 0 0x1000>,
+		      <0 0x11000b80 0 0x80>,
+		      <0 0x11000c00 0 0x80>;
+		interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 115 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 141 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg_ao CLK_INFRA_BTIF>,
+			 <&infracfg_ao CLK_INFRA_AP_DMA>;
+		clock-names = "btifc", "apdmac";
+	};
+
+	consys: consys@18002000 {
+		compatible = "mediatek,mt6768-consys";
+		reg = <0 0x18002000 0 0x1000>,
+		      <0 0x10007000 0 0x100>,
+		      <0 0x10001000 0 0x1000>,
+		      <0 0x10006000 0 0x1000>,
+		      <0 0x18007000 0 0x1000>,
+		      <0 0x180b1000 0 0x1000>,
+		      <0 0x180a3000 0 0x1000>,
+		      <0 0x180a5000 0 0x800>,
+		      <0 0x180c1000 0 0x1000>,
+		      <0 0x18004000 0 0x1000>;
+		interrupts = <GIC_SPI 284 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 287 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&spm MT6768_POWER_DOMAIN_CONN>;
+		memory-region = <&wmt_reserved>;
+		vcn18-supply = <&mt6358_vcn18_reg>;
+		vcn28-supply = <&mt6358_vcn28_reg>;
+		vcn33_bt-supply = <&mt6358_vcn33_reg>;
+		vcn33_wifi-supply = <&mt6358_vcn33_reg>;
+	};
+
+	wifi: wifi@18000000 {
+		compatible = "mediatek,wifi";
+		reg = <0 0x18000000 0 0x100000>;
+		interrupts = <GIC_SPI 285 IRQ_TYPE_LEVEL_LOW>;
+		memory-region = <&wifi_reserved>;
+		flavor-bin = "a";
+	};
+};
 
 /*
  * TODO: Fingerprint sensor on &spi5 (GPIO13..16):

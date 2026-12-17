@@ -19,7 +19,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu \
+            clang \
+            lld \
+            llvm \
             device-tree-compiler \
             ccache \
             make \
@@ -33,24 +35,25 @@ jobs:
             python3 \
             xz-utils \
             zstd \
-            rsync
+            rsync \
+            git
 
       - name: Restore ccache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-${{ github.sha }}
+          key: ccache-llvm-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-${{ github.sha }}
           restore-keys: |
-            ccache-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-
-            ccache-rmx3171-
+            ccache-llvm-rmx3171-${{ hashFiles('arch/arm64/configs/mt6768_defconfig', 'arch/arm64/configs/rmx3171.config') }}-
+            ccache-llvm-rmx3171-
 
       - name: Configure kernel (mt6768_defconfig + rmx3171.config)
         run: |
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- mt6768_defconfig
-          ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+          make ARCH=arm64 LLVM=1 mt6768_defconfig
+          ARCH=arm64 LLVM=1 \
             ./scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/rmx3171.config
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          grep -E "^CONFIG_(CMDLINE|BLK_DEV_INITRD|RD_GZIP|RD_ZSTD|CHARGER_BQ25890|DRM_SIMPLEDRM|DRM_FBDEV_EMULATION|FRAMEBUFFER_CONSOLE|VT|VT_CONSOLE|USB_CONFIGFS_RNDIS|USB_CONFIGFS_ECM|USB_CONFIGFS_NCM|DEBUG_INFO_NONE)=" .config
+          make ARCH=arm64 LLVM=1 olddefconfig
+          grep -E "^CONFIG_(CMDLINE|BLK_DEV_INITRD|RD_GZIP|RD_ZSTD|CHARGER_BQ25890|DRM_SIMPLEDRM|DRM_FBDEV_EMULATION|FRAMEBUFFER_CONSOLE|VT|VT_CONSOLE|USB_CONFIGFS_RNDIS|USB_CONFIGFS_ECM|USB_CONFIGFS_NCM|SPI_MT65XX|TOUCHSCREEN_ILITEK_ILI9882N_SPI|BT|CFG80211|DEBUG_INFO_NONE)=" .config
           for opt in \
             CONFIG_BLK_DEV_INITRD=y \
             CONFIG_RD_GZIP=y \
@@ -60,6 +63,10 @@ jobs:
             CONFIG_FRAMEBUFFER_CONSOLE=y \
             CONFIG_USB_CONFIGFS_RNDIS=y \
             CONFIG_USB_CONFIGFS_ECM=y \
+            CONFIG_SPI_MT65XX=y \
+            CONFIG_TOUCHSCREEN_ILITEK_ILI9882N_SPI=m \
+            CONFIG_BT=y \
+            CONFIG_CFG80211=y \
             CONFIG_DEBUG_INFO_NONE=y; do
             grep -qx "$opt" .config || { echo "Missing required option: $opt"; exit 1; }
           done
@@ -68,24 +75,48 @@ jobs:
             exit 1
           fi
 
-      - name: Build Image.gz, RMX3171 DTB, and modules
+      - name: Build Image.gz, RMX3171 DTB, and modules (LLVM=1)
         run: |
           export CCACHE_DIR="$HOME/.cache/ccache"
           ccache -M 2G
           ccache -z
-          make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC="ccache aarch64-linux-gnu-gcc" \
+          make -j$(nproc) ARCH=arm64 LLVM=1 \
+            CC="ccache clang" \
             Image.gz mediatek/mt6769z-realme-rmx3171.dtb modules
           ccache -s
+
+      - name: Build MediaTek CONSYS external modules (mt6768-mainline/connsys)
+        run: |
+          rm -rf ../connsys
+          mkdir -p ../connsys
+          git -C ../connsys init
+          git -C ../connsys remote add origin https://github.com/mt6768-mainline/connsys.git
+          git -C ../connsys fetch --depth=1 origin 25fde1bf90bbce0c18d02ebe243aa1895aab9030
+          git -C ../connsys checkout FETCH_HEAD
+          make -C ../connsys -j$(nproc) KDIR="$PWD" ARCH=arm64 LLVM=1 modules
 
       - name: Package kernel outputs
         run: |
           mkdir -p out/modules-stage
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+          make ARCH=arm64 LLVM=1 \
+            INSTALL_MOD_PATH="$PWD/out/modules-stage" \
+            INSTALL_MOD_STRIP=1 \
+            modules_install
+          make -C ../connsys KDIR="$PWD" ARCH=arm64 LLVM=1 \
             INSTALL_MOD_PATH="$PWD/out/modules-stage" \
             INSTALL_MOD_STRIP=1 \
             modules_install
           rm -f out/modules-stage/lib/modules/*/build out/modules-stage/lib/modules/*/source
+          KREL=$(cat include/config/kernel.release)
+          depmod -a -b "$PWD/out/modules-stage" "$KREL"
+          for mod in ilitek_ili9882n_spi btif_drv wmt_drv wmt_chrdev_wifi wlan_drv_gen4m_6768 mtk_stp_hci; do
+            found=$(find "out/modules-stage/lib/modules/$KREL" -name "${mod}.ko*" | head -n 1)
+            if [ -z "$found" ]; then
+              echo "ERROR: Missing required module ${mod}.ko*"
+              exit 1
+            fi
+            echo "Verified module: $found"
+          done
           tar -C out/modules-stage -czf out/modules.tar.gz lib
           cp arch/arm64/boot/Image.gz out/Image.gz
           cp arch/arm64/boot/dts/mediatek/mt6769z-realme-rmx3171.dtb out/mt6769z-realme-rmx3171.dtb

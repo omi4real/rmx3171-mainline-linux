@@ -515,6 +515,19 @@ config TOUCHSCREEN_ILITEK
 	  To compile this driver as a module, choose M here: the
 	  module will be called ilitek_ts_i2c.
 
+config TOUCHSCREEN_ILITEK_ILI9882N_SPI
+	tristate "Ilitek ILI9882N SPI TDDI touchscreen support"
+	depends on SPI
+	depends on GPIOLIB || COMPILE_TEST
+	help
+	  Say Y or M here if you have an Ilitek ILI9882N SPI TDDI
+	  touchscreen controller (such as on Realme Narzo 30A / RMX3171).
+	  This driver supports Intel HEX IRAM firmware host-download and
+	  the Ilitek SPI v5.6 multitouch protocol.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ilitek_ili9882n_spi.
+
 config TOUCHSCREEN_IPROC
 	tristate "IPROC touch panel driver support"
 	depends on ARCH_BCM_IPROC || COMPILE_TEST
