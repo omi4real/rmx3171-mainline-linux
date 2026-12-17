@@ -61,6 +61,7 @@ properties:
       - items:
           - enum:
               - realme,monet
+              - realme,rmx3171
               - xiaomi,merlin
           - const: mediatek,mt6768
       - items:

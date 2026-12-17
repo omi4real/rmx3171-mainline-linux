@@ -1,0 +1,56 @@
+name: Build RMX3171 Mainline Kernel & DTB
+
+on:
+  push:
+    branches:
+      - rmx3171-bringup
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            device-tree-compiler \
+            make \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            kmod \
+            cpio \
+            python3 \
+            xz-utils \
+            zstd \
+            rsync
+
+      - name: Configure kernel (mt6768_defconfig)
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- mt6768_defconfig
+
+      - name: Build Image.gz and RMX3171 DTB
+        run: |
+          make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            Image.gz mediatek/mt6769z-realme-rmx3171.dtb
+          ls -lh \
+            arch/arm64/boot/Image.gz \
+            arch/arm64/boot/dts/mediatek/mt6769z-realme-rmx3171.dtb
+
+      - name: Upload Image.gz and DTB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx3171-mainline-kernel
+          path: |
+            arch/arm64/boot/Image.gz
+            arch/arm64/boot/dts/mediatek/mt6769z-realme-rmx3171.dtb
+          if-no-files-found: error
