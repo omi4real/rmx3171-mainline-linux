@@ -58,7 +58,24 @@
 	};
 
 	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
 		stdout-path = "serial0:921600n8";
+
+		framebuffer0: framebuffer@7ba10000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0x7ba10000 0 0xff0000>;
+			memory-region = <&framebuffer_mem>;
+			width = <720>;
+			height = <1600>;
+			stride = <2944>;
+			format = "a8r8g8b8";
+			vpos-supply = <&reg_lcd_vpos>;
+			vneg-supply = <&reg_lcd_vneg>;
+			status = "okay";
+		};
 	};
 
 	/*
@@ -109,10 +126,11 @@
 			no-map;
 		};
 
-		/*
-		 * TODO: Add simple-framebuffer reserved region if needed for early display:
-		 * framebuffer@7ba10000 { reg = <0 0x7ba10000 0 0xff0000>; no-map; };
-		 */
+		/* 15.94 MiB bootloader (LK) framebuffer (mblock-12-framebuffer / atag,videolfb) */
+		framebuffer_mem: framebuffer@7ba10000 {
+			reg = <0 0x7ba10000 0 0xff0000>;
+			no-map;
+		};
 	};
 
 	thermal-zones {
@@ -301,6 +319,7 @@
 			regulator-name = "lcd_bias_enp";
 			regulator-min-microvolt = <5500000>;
 			regulator-max-microvolt = <5500000>;
+			regulator-boot-on;
 			enable-gpios = <&pio 169 GPIO_ACTIVE_HIGH>;
 		};
 
@@ -308,6 +327,7 @@
 			regulator-name = "lcd_bias_enn";
 			regulator-min-microvolt = <5500000>;
 			regulator-max-microvolt = <5500000>;
+			regulator-boot-on;
 			enable-gpios = <&pio 165 GPIO_ACTIVE_HIGH>;
 		};
 	};
