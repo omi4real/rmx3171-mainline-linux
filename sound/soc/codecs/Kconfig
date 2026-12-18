@@ -2141,6 +2141,13 @@ config SND_SOC_SIGMADSP_REGMAP
 config SND_SOC_SIMPLE_AMPLIFIER
 	tristate "Simple Audio Amplifier"
 
+config SND_SOC_SIA8101
+	tristate "Si-In SIA8101 Audio Amplifier"
+	depends on GPIOLIB
+	help
+	  Enable support for the Si-In SIA8101 mono audio amplifier
+	  controlled via GPIO / One-Wire Interface (OWI) enable pulses.
+
 config SND_SOC_SIMPLE_MUX
 	tristate "Simple Audio Mux"
 	depends on GPIOLIB
@@ -2965,6 +2972,14 @@ config SND_SOC_MT6358
 	help
 	  Enable support for the platform which uses MT6358 as
 	  external codec device.
+
+config SND_SOC_MT6358_ACCDET
+	tristate "MediaTek MT6358 ACCDET driver"
+	depends on MFD_MT6397
+	help
+	  ACCDET means Accessory Detection technology, MediaTek develops it
+	  for ASoC codec soc-jack detection mechanism on MT6358 PMICs.
+	  Select N if you don't have jack on board.
 
 config SND_SOC_MT6359
 	tristate "MediaTek MT6359 Codec"
