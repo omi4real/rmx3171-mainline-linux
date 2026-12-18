@@ -62,7 +62,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6768[] = {
 			BUS_PROT_INFRA_NOACK_1(MT6768_TOP_AXI_PROT_EN_1_CONN_STEP1),
 			BUS_PROT_INFRA_NOACK(MT6768_TOP_AXI_PROT_EN_CONN_STEP2),
 		},
-		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_ACTIVE_WAKEUP,
 	},
 	[MT6768_POWER_DOMAIN_MM] = {
 		.name = "mm",

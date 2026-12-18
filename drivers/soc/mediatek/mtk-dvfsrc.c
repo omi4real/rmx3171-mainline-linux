@@ -748,9 +748,9 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
 		      0, 0, 0, 0, 0, 0, &ares);
-	dev_info(&pdev->dev,
-		 "DVFSRC INIT SMC: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		 ares.a0, ares.a1, ares.a2, ares.a3);
+	dev_dbg(&pdev->dev,
+		"DVFSRC INIT SMC: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		ares.a0, ares.a1, ares.a2, ares.a3);
 	if (ares.a0)
 		return dev_err_probe(&pdev->dev, -EINVAL, "DVFSRC init failed: %lu\n", ares.a0);
 
@@ -780,9 +780,9 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 	/* Everything is set up - make it run! */
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
 		      0, 0, 0, 0, 0, 0, &ares);
-	dev_info(&pdev->dev,
-		 "DVFSRC START SMC: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		 ares.a0, ares.a1, ares.a2, ares.a3);
+	dev_dbg(&pdev->dev,
+		"DVFSRC START SMC: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		ares.a0, ares.a1, ares.a2, ares.a3);
 	if (ares.a0 & BIT(0))
 		return dev_err_probe(&pdev->dev, -EINVAL, "Cannot start DVFSRC: %lu\n", ares.a0);
 

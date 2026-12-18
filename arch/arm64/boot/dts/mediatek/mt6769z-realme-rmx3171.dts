@@ -405,8 +405,13 @@
 };
 
 &dvfsrc {
-	/* Built as module in Milestone 3B Build 1 for safe TF-A DVFSRC verification */
-	status = "okay";
+	/*
+	 * Disabled on stock RMX3171 Android 10 TF-A: probing mtk-dvfsrc invokes
+	 * MTK_SIP_DVFSRC_VCOREFS_CONTROL and triggers a synchronous EL3 reset.
+	 * CPU/CCI/SVS/GPU OPPs remain active via drivers/opp/of.c _read_bw()
+	 * skipping bandwidth voting when no interconnects are attached.
+	 */
+	status = "disabled";
 };
 
 /*
@@ -464,7 +469,7 @@
 
 /* Helio G85 (MT6769Z) 975/1000 MHz OPPs are present in mt6768.dtsi via opp-supported-hw */
 &gpu {
-	/* Keep interconnects deleted until DVFSRC stock TF-A support is verified */
+	/* Interconnects omitted because stock RMX3171 Android 10 TF-A lacks DVFSRC SiP support */
 	mali-supply = <&mt6358_vgpu_reg>;
 	/delete-property/ interconnects;
 	status = "okay";
