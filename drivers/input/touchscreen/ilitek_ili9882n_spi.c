@@ -714,7 +714,7 @@ static int ili_program_iram(struct ili9882n_ts *ts)
 	}
 
 	ret = ili_ice_mode_ctrl(ts, false, false);
-	mdelay(30);
+	msleep(60);
 	return ret;
 
 out_exit_ice:
@@ -1005,6 +1005,7 @@ static void ili9882n_resume_work(struct work_struct *work)
 
 	ts->report_enabled = true;
 	if (!ts->irq_enabled) {
+		irq_set_irqchip_state(ts->spi->irq, IRQCHIP_STATE_PENDING, false);
 		enable_irq(ts->spi->irq);
 		ts->irq_enabled = true;
 	}

@@ -65,7 +65,8 @@ static int tps65132_regulator_enable(struct regulator_dev *rdev)
 	struct tps65132_regulator *tps = rdev_get_drvdata(rdev);
 	int id = rdev_get_id(rdev);
 	struct tps65132_reg_pdata *rpdata = &tps->reg_pdata[id];
-	int ret;
+	bool need_restore = false;
+	int i, ret;
 
 	if (!IS_ERR(rpdata->en_gpiod)) {
 		gpiod_set_value_cansleep(rpdata->en_gpiod, 1);
@@ -74,15 +75,34 @@ static int tps65132_regulator_enable(struct regulator_dev *rdev)
 
 	/*
 	 * Some compatible dual-bias ICs (e.g. OCP2130) reset volatile voltage
-	 * registers when shut down via ENP/ENN; restore the target voltage after
-	 * re-enabling the output.
+	 * registers when shut down via ENP/ENN; restore all active rails once
+	 * outputs enable.
 	 */
-	if (rpdata->vsel_valid) {
-		usleep_range(1000, 1500);
-		ret = regulator_set_voltage_sel_regmap(rdev, rpdata->vsel);
-		if (ret < 0)
-			dev_warn(tps->dev, "Failed to restore voltage sel %u: %d\n",
-				 rpdata->vsel, ret);
+	for (i = 0; i < TPS65132_MAX_REGULATORS; i++) {
+		if (tps->reg_pdata[i].vsel_valid &&
+		    (i == id || tps->reg_pdata[i].ena_gpio_state)) {
+			need_restore = true;
+			break;
+		}
+	}
+
+	if (need_restore) {
+		usleep_range(1500, 2000);
+		for (i = 0; i < TPS65132_MAX_REGULATORS; i++) {
+			struct tps65132_reg_pdata *p = &tps->reg_pdata[i];
+			unsigned int reg = (i == TPS65132_REGULATOR_ID_VPOS) ?
+					   TPS65132_REG_VPOS : TPS65132_REG_VNEG;
+
+			if (!p->vsel_valid || !(i == id || p->ena_gpio_state))
+				continue;
+
+			ret = regmap_update_bits(rdev->regmap, reg,
+						 TPS65132_VOUT_MASK, p->vsel);
+			if (ret < 0)
+				dev_warn(tps->dev,
+					 "Failed to restore reg %#x sel %u: %d\n",
+					 reg, p->vsel, ret);
+		}
 	}
 
 	/* Hardware automatically enable discharge bit in enable */
@@ -288,6 +308,15 @@ static int tps65132_probe(struct i2c_client *client)
 			dev_err(dev, "regulator %s register failed: %d\n",
 				tps_regs_desc[id].name, ret);
 			return ret;
+		}
+
+		/* Capture boot-inherited or constraint-applied voltage selector for re-enable. */
+		if (!tps->reg_pdata[id].vsel_valid) {
+			ret = regulator_get_voltage_sel_regmap(rdev);
+			if (ret >= 0) {
+				tps->reg_pdata[id].vsel = ret;
+				tps->reg_pdata[id].vsel_valid = true;
+			}
 		}
 	}
 	return 0;
