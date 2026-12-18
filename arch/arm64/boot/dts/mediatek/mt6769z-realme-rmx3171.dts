@@ -22,11 +22,14 @@
 
 	battery: battery {
 		compatible = "simple-battery";
+		device-chemistry = "lithium-ion-polymer";
 		alert-celsius = <0 45>;
 		charge-full-design-microamp-hours = <6000000>;
 		charge-term-current-microamp = <300000>;
 		constant-charge-current-max-microamp = <2200000>;
 		constant-charge-voltage-max-microvolt = <4435000>;
+		/* Median 105.0 mOhm cell resistance from stock battery2_profile_t1 */
+		factory-internal-resistance-micro-ohms = <105000>;
 		ocv-capacity-celsius = <25>;
 		/* Extracted from downstream battery2_profile_t1 (6000 mAh pack, 25C) */
 		ocv-capacity-table-0 =
@@ -579,6 +582,12 @@
 		pinctrl-0 = <&secondary_charger_pins>;
 		pinctrl-names = "default";
 		wakeup-source;
+		/*
+		 * Secondary parallel charger kept in HZ/sleep on stock except during
+		 * 18W dual fast charging; mainline rt9471 defaults VCHG to 4.20V
+		 * (falsely reporting Full at ~83% SOC) and duplicates UPower line-power.
+		 */
+		status = "disabled";
 
 		rt9471_otg_vbus: usb-otg-vbus-regulator {
 			regulator-name = "usb-otg-vbus";
@@ -678,7 +687,7 @@
 	io-channels = <&pmic_adc MT6358_AUXADC_BATADC>, <&battery_thermistor>;
 	io-channel-names = "voltage", "temp";
 	monitored-battery = <&battery>;
-	power-supplies = <&bq25890>, <&rt9471>;
+	power-supplies = <&bq25890>;
 	shunt-resistor-micro-ohms = <5000>;
 	mediatek,car-tune-value = <1000>;
 	status = "okay";

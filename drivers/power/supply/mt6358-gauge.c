@@ -134,6 +134,8 @@
 
 /* Monitoring interval */
 #define MT6358_FG_MONITOR_DELAY_MS		(10 * MSEC_PER_SEC)
+/* Maximum allowed divergence (%) before recalibrating saved SOC from boot OCV */
+#define MT6358_SAVED_SOC_MAX_DIFF		15
 
 struct mt6358_gauge {
 	struct device *dev;
@@ -156,6 +158,7 @@ struct mt6358_gauge {
 
 	bool is_warm_boot;
 	bool present;
+	bool work_ready;
 	int boot_ocv_uv;
 	int soc;
 	s64 initial_charge_uah;
@@ -631,6 +634,15 @@ static void mt6358_fg_monitor_work(struct work_struct *work)
 			      msecs_to_jiffies(MT6358_FG_MONITOR_DELAY_MS));
 }
 
+static void mt6358_gauge_external_power_changed(struct power_supply *psy)
+{
+	struct mt6358_gauge *gauge = power_supply_get_drvdata(psy);
+
+	if (READ_ONCE(gauge->work_ready))
+		mod_delayed_work(system_wq, &gauge->monitor_work, 0);
+	power_supply_changed(psy);
+}
+
 static int mt6358_gauge_get_property(struct power_supply *psy,
 				     enum power_supply_property psp,
 				     union power_supply_propval *val)
@@ -799,7 +811,8 @@ static int mt6358_gauge_psy_init(struct power_supply *psy)
 {
 	struct mt6358_gauge *gauge = power_supply_get_drvdata(psy);
 	struct power_supply_battery_info *bat_info = psy->battery_info;
-	int saved_soc, temp_mc, temp_c = MT6358_OCV_TEMP_NOMINAL_C;
+	int saved_soc, ocv_soc, temp_mc, temp_c = MT6358_OCV_TEMP_NOMINAL_C;
+	bool boot_ocv_valid;
 	int ret;
 
 	if (!bat_info)
@@ -812,31 +825,38 @@ static int mt6358_gauge_psy_init(struct power_supply *psy)
 	gauge->total_cap_uah = bat_info->charge_full_design_uah;
 
 	ret = mt6358_fg_read_boot_ocv(gauge, bat_info, &gauge->boot_ocv_uv);
+	boot_ocv_valid = (ret == 0);
 	if (ret)
 		gauge->boot_ocv_uv = MT6358_DEFAULT_OCV_UV;
 
-	saved_soc = mt6358_fg_read_saved_soc(gauge);
-	if (gauge->is_warm_boot && saved_soc >= 0) {
-		gauge->soc = saved_soc;
-	} else if (bat_info->ocv_table[0]) {
+	if (bat_info->ocv_table[0]) {
 		ret = mt6358_fg_read_temp_mc(gauge, &temp_mc);
 		if (ret == 0)
 			temp_c = DIV_ROUND_CLOSEST(temp_mc, MILLI);
 
-		gauge->soc = power_supply_batinfo_ocv2cap(bat_info,
-							  gauge->boot_ocv_uv,
-							  temp_c);
+		ocv_soc = power_supply_batinfo_ocv2cap(bat_info,
+						       gauge->boot_ocv_uv,
+						       temp_c);
+		if (ocv_soc < 0)
+			return ocv_soc;
 	} else if (bat_info->voltage_max_design_uv > bat_info->voltage_min_design_uv &&
 		   bat_info->voltage_min_design_uv > 0) {
 		int min_uv = bat_info->voltage_min_design_uv;
 		int max_uv = bat_info->voltage_max_design_uv;
 
-		gauge->soc = clamp((int)div_s64((s64)(gauge->boot_ocv_uv - min_uv) * PERCENT,
-						max_uv - min_uv), 0, PERCENT);
+		ocv_soc = clamp((int)div_s64((s64)(gauge->boot_ocv_uv - min_uv) * PERCENT,
+					     max_uv - min_uv), 0, PERCENT);
 	} else {
 		return dev_err_probe(gauge->dev, -EINVAL,
 				     "no battery OCV table or min/max design voltages\n");
 	}
+
+	saved_soc = mt6358_fg_read_saved_soc(gauge);
+	if (gauge->is_warm_boot && saved_soc >= 0 &&
+	    (!boot_ocv_valid || abs(saved_soc - ocv_soc) <= MT6358_SAVED_SOC_MAX_DIFF))
+		gauge->soc = saved_soc;
+	else
+		gauge->soc = ocv_soc;
 
 	gauge->initial_charge_uah = div_s64(gauge->total_cap_uah * gauge->soc, PERCENT);
 
@@ -849,6 +869,10 @@ static int mt6358_gauge_psy_init(struct power_supply *psy)
 		return ret;
 
 	mt6358_fg_save_soc(gauge, gauge->soc);
+
+	dev_info(gauge->dev,
+		 "boot_ocv=%d uV (valid=%d), ocv_soc=%d%%, saved_soc=%d, init_soc=%d%%\n",
+		 gauge->boot_ocv_uv, boot_ocv_valid, ocv_soc, saved_soc, gauge->soc);
 
 	ret = regmap_set_bits(gauge->regmap, MT6358_FGADC_RST_CON0,
 			      MT6358_FG_RSTB_STATUS);
@@ -918,21 +942,23 @@ static int mt6358_gauge_probe(struct platform_device *pdev)
 					 (gauge->chan_bat_temp ? 0 : 1);
 	gauge->psy_desc.init = mt6358_gauge_psy_init;
 	gauge->psy_desc.get_property = mt6358_gauge_get_property;
-	gauge->psy_desc.external_power_changed = power_supply_changed;
+	gauge->psy_desc.external_power_changed = mt6358_gauge_external_power_changed;
 	gauge->psy_desc.no_thermal = true;
 
 	psy_cfg.fwnode = dev_fwnode(dev);
 	psy_cfg.drv_data = gauge;
+
+	ret = devm_delayed_work_autocancel(dev, &gauge->monitor_work,
+					   mt6358_fg_monitor_work);
+	if (ret)
+		return ret;
 
 	gauge->psy = devm_power_supply_register(dev, &gauge->psy_desc, &psy_cfg);
 	if (IS_ERR(gauge->psy))
 		return dev_err_probe(dev, PTR_ERR(gauge->psy),
 				     "failed to register power supply\n");
 
-	ret = devm_delayed_work_autocancel(dev, &gauge->monitor_work,
-					   mt6358_fg_monitor_work);
-	if (ret)
-		return ret;
+	WRITE_ONCE(gauge->work_ready, true);
 
 	gauge->irq_coulomb_h = platform_get_irq_byname_optional(pdev, "COULOMB_H");
 	gauge->irq_coulomb_l = platform_get_irq_byname_optional(pdev, "COULOMB_L");
