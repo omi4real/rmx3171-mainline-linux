@@ -108,7 +108,6 @@ struct ili9882n_ts {
 	atomic_t ice_mode;
 	atomic_t cmd_int_wait;
 	bool report_enabled;
-	unsigned int dbg_irqs_left;
 
 	u8 *spi_tx;
 	u8 *spi_rx;
@@ -915,15 +914,6 @@ static irqreturn_t ili9882n_irq_handler(int irq, void *dev_id)
 	rlen = min_t(u32, ts->demo_pkt_len, sizeof(pkt));
 	if (rlen > 0) {
 		ret = ili_spi_wrapper(ts, NULL, 0, pkt, rlen, false);
-		if (ts->dbg_irqs_left > 0) {
-			ts->dbg_irqs_left--;
-			if (ret == 0)
-				dev_info(ts->dev, "IRQ #%u: ret=0 pkt[0..15]=%*ph\n",
-					 20 - ts->dbg_irqs_left, (int)min_t(u32, rlen, 16), pkt);
-			else
-				dev_info(ts->dev, "IRQ #%u: spi ret=%d raw[0..15]=%*ph\n",
-					 20 - ts->dbg_irqs_left, ret, 16, ts->spi_rx);
-		}
 		if (ret == 0 && pkt[0] == ILI_PKT_DEMO_ID) {
 			expected_csum = ili_calc_pkt_checksum(pkt, rlen - 1);
 			if (expected_csum == pkt[rlen - 1])
@@ -959,7 +949,6 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 
 	ts->spi = spi;
 	ts->dev = &spi->dev;
-	ts->dbg_irqs_left = 20;
 	spi_set_drvdata(spi, ts);
 
 	mutex_init(&ts->lock);
