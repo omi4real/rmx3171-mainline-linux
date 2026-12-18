@@ -19,6 +19,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/of_iommu.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/pci.h>
@@ -704,12 +705,41 @@ update_iova_region:
 static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 {
 	struct mtk_iommu_domain *dom;
+	struct mtk_iommu_data *data, *frstdata;
+	unsigned int bankid;
+	int ret, region_id;
 
 	dom = kzalloc_obj(*dom);
 	if (!dom)
 		return NULL;
 	mutex_init(&dom->mutex);
 	dom->domain.pgsize_bitmap = SZ_4K | SZ_64K | SZ_1M | SZ_16M;
+
+	/*
+	 * Finalize the page table and bank before device attachment so
+	 * iommu_create_device_direct_mappings() can establish 1:1 mappings
+	 * for bootloader-active reserved memory prior to enabling translation.
+	 */
+	data = dev ? dev_iommu_priv_get(dev) : NULL;
+	if (data) {
+		region_id = mtk_iommu_get_iova_region_id(dev, data->plat_data);
+		if (region_id < 0) {
+			kfree(dom);
+			return ERR_PTR(region_id);
+		}
+
+		bankid = mtk_iommu_get_bank_id(dev, data->plat_data);
+		frstdata = mtk_iommu_get_frst_data(data->hw_list);
+
+		mutex_lock(&frstdata->mutex);
+		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id);
+		mutex_unlock(&frstdata->mutex);
+		if (ret) {
+			kfree(dom);
+			return ERR_PTR(ret);
+		}
+		dom->bank = &data->bank[bankid];
+	}
 
 	return &dom->domain;
 }
@@ -1053,6 +1083,8 @@ static void mtk_iommu_get_resv_regions(struct device *dev,
 
 		list_add_tail(&region->list, head);
 	}
+
+	of_iommu_get_resv_regions(dev, head);
 }
 
 static const struct iommu_ops mtk_iommu_ops = {

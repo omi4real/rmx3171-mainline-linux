@@ -519,6 +519,7 @@ config TOUCHSCREEN_ILITEK_ILI9882N_SPI
 	tristate "Ilitek ILI9882N SPI TDDI touchscreen support"
 	depends on SPI
 	depends on GPIOLIB || COMPILE_TEST
+	depends on DRM || !DRM
 	help
 	  Say Y or M here if you have an Ilitek ILI9882N SPI TDDI
 	  touchscreen controller (such as on Realme Narzo 30A / RMX3171).

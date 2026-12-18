@@ -25,6 +25,9 @@
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_panel.h>
 
 #define ILI_SPI_WRITE			0x82
 #define ILI_SPI_READ			0x83
@@ -108,11 +111,17 @@ struct ili9882n_ts {
 	atomic_t ice_mode;
 	atomic_t cmd_int_wait;
 	bool report_enabled;
+	bool irq_enabled;
+	bool fw_loaded;
 
 	u8 *spi_tx;
 	u8 *spi_rx;
 	u8 *iram_buf;
+	u8 *fw_buf;
 	const char *fw_name;
+
+	struct drm_panel_follower panel_follower;
+	struct work_struct resume_work;
 
 	u32 chip_pid;
 	u32 core_ver;
@@ -587,39 +596,66 @@ static int ili_iram_read_tail_crc(struct ili9882n_ts *ts, u32 crc_addr, u32 *crc
 	return 0;
 }
 
-static int ili_upload_firmware(struct ili9882n_ts *ts)
+static void ili_free_fw_buf(void *data)
 {
-	static const enum ili_fw_block ap_blocks[] = {
-		ILI_BLK_AP, ILI_BLK_DATA, ILI_BLK_TUNING,
-	};
+	struct ili9882n_ts *ts = data;
+
+	vfree(ts->fw_buf);
+	ts->fw_buf = NULL;
+	ts->fw_loaded = false;
+}
+
+static int ili_load_firmware_image(struct ili9882n_ts *ts)
+{
 	const struct firmware *fw;
 	u8 *pfw;
-	int i, ret;
+	int ret;
+
+	if (ts->fw_loaded)
+		return 0;
+
+	pfw = vmalloc(ILI_MAX_HEX_SIZE);
+	if (!pfw)
+		return -ENOMEM;
 
 	ret = request_firmware(&fw, ts->fw_name, ts->dev);
 	if (ret) {
 		dev_err(ts->dev, "failed to request touch firmware %s: %d\n", ts->fw_name, ret);
+		vfree(pfw);
 		return ret;
-	}
-
-	pfw = vmalloc(ILI_MAX_HEX_SIZE);
-	if (!pfw) {
-		release_firmware(fw);
-		return -ENOMEM;
 	}
 
 	ret = ili_parse_hex_fw(ts, fw, pfw);
 	release_firmware(fw);
 	if (ret) {
 		dev_err(ts->dev, "failed to parse Ilitek HEX firmware %s: %d\n", ts->fw_name, ret);
-		goto out_free;
+		vfree(pfw);
+		return ret;
 	}
 
+	ts->fw_buf = pfw;
+	ts->fw_loaded = true;
+	return 0;
+}
+
+static int ili_program_iram(struct ili9882n_ts *ts)
+{
+	static const enum ili_fw_block ap_blocks[] = {
+		ILI_BLK_AP, ILI_BLK_DATA, ILI_BLK_TUNING,
+	};
+	const u8 *pfw;
+	int i, ret;
+
+	ret = ili_load_firmware_image(ts);
+	if (ret)
+		return ret;
+
+	pfw = ts->fw_buf;
 	ili_tp_hw_reset(ts);
 
 	ret = ili_ice_mode_ctrl(ts, true, false);
 	if (ret)
-		goto out_free;
+		return ret;
 
 	ret = ili_ice_read(ts, ILI_PID_ADDR, &ts->chip_pid, sizeof(u32));
 	if (ret) {
@@ -679,14 +715,11 @@ static int ili_upload_firmware(struct ili9882n_ts *ts)
 
 	ret = ili_ice_mode_ctrl(ts, false, false);
 	mdelay(30);
-
-out_free:
-	vfree(pfw);
 	return ret;
 
 out_exit_ice:
 	ili_ice_mode_ctrl(ts, false, false);
-	goto out_free;
+	return ret;
 }
 
 static int ili_send_pre_and_read(struct ili9882n_ts *ts, u8 cmd_byte, u8 *rxbuf, u32 rlen, bool send_pre)
@@ -932,10 +965,94 @@ static irqreturn_t ili9882n_irq_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+static void ili_release_all_touches(struct ili9882n_ts *ts)
+{
+	int i;
+
+	if (!ts->input)
+		return;
+
+	for (i = 0; i < ILI_MAX_TOUCHES; i++) {
+		input_mt_slot(ts->input, i);
+		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(ts->input);
+	input_sync(ts->input);
+}
+
+static void ili9882n_resume_work(struct work_struct *work)
+{
+	struct ili9882n_ts *ts = container_of(work, struct ili9882n_ts, resume_work);
+	int attempt, ret = -EIO;
+
+	mutex_lock(&ts->lock);
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = ili_program_iram(ts);
+		if (!ret)
+			break;
+		msleep(20);
+	}
+	if (ret) {
+		dev_err(ts->dev, "ILI9882N TDDI resume FW download failed: %d\n", ret);
+		mutex_unlock(&ts->lock);
+		return;
+	}
+
+	if (query_live_info) {
+		ili_check_spi_ack(ts);
+		ili_query_live_info(ts);
+	}
+
+	ts->report_enabled = true;
+	if (!ts->irq_enabled) {
+		enable_irq(ts->spi->irq);
+		ts->irq_enabled = true;
+	}
+	mutex_unlock(&ts->lock);
+}
+
+static int ili9882n_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct ili9882n_ts *ts = container_of(follower, struct ili9882n_ts, panel_follower);
+
+	schedule_work(&ts->resume_work);
+	return 0;
+}
+
+static int ili9882n_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct ili9882n_ts *ts = container_of(follower, struct ili9882n_ts, panel_follower);
+
+	cancel_work_sync(&ts->resume_work);
+
+	/*
+	 * Disable the IRQ before taking ts->lock because the threaded IRQ handler
+	 * also acquires ts->lock; panel->follower_lock serializes prepare/unprepare.
+	 */
+	if (ts->irq_enabled) {
+		disable_irq(ts->spi->irq);
+		ts->irq_enabled = false;
+	}
+
+	mutex_lock(&ts->lock);
+	ts->report_enabled = false;
+	ili_release_all_touches(ts);
+	mutex_unlock(&ts->lock);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs ili9882n_panel_follower_funcs = {
+	.panel_prepared = ili9882n_panel_prepared,
+	.panel_unpreparing = ili9882n_panel_unpreparing,
+};
+
 static int ili9882n_spi_probe(struct spi_device *spi)
 {
 	struct ili9882n_ts *ts;
 	struct input_dev *input;
+	bool follower = drm_is_panel_follower(&spi->dev);
+	unsigned long irq_flags = IRQF_ONESHOT;
 	int ret;
 
 	if (!spi->irq) {
@@ -953,6 +1070,7 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 
 	mutex_init(&ts->lock);
 	init_waitqueue_head(&ts->inq);
+	INIT_WORK(&ts->resume_work, ili9882n_resume_work);
 
 	ts->spi_tx = devm_kmalloc(&spi->dev, ILI_SPI_BUF_SIZE, GFP_KERNEL);
 	ts->spi_rx = devm_kmalloc(&spi->dev, ILI_SPI_BUF_SIZE, GFP_KERNEL);
@@ -987,20 +1105,32 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(&spi->dev, ret, "spi_setup failed\n");
 
+	ret = devm_add_action_or_reset(&spi->dev, ili_free_fw_buf, ts);
+	if (ret)
+		return ret;
+
 	mutex_lock(&ts->lock);
-	ret = ili_upload_firmware(ts);
-	if (!ret && query_live_info)
-		ili_check_spi_ack(ts);
+	ret = ili_load_firmware_image(ts);
+	if (!ret && !follower) {
+		ret = ili_program_iram(ts);
+		if (!ret && query_live_info)
+			ili_check_spi_ack(ts);
+	}
 	mutex_unlock(&ts->lock);
 	if (ret)
-		return dev_err_probe(&spi->dev, ret, "ILI9882N firmware download failed\n");
+		return dev_err_probe(&spi->dev, ret, "ILI9882N firmware preparation failed\n");
+
+	if (follower)
+		irq_flags |= IRQF_NO_AUTOEN;
 
 	ret = devm_request_threaded_irq(&spi->dev, spi->irq, NULL,
 					ili9882n_irq_handler,
-					IRQF_ONESHOT,
+					irq_flags,
 					dev_name(&spi->dev), ts);
 	if (ret)
 		return dev_err_probe(&spi->dev, ret, "failed to request IRQ %d\n", spi->irq);
+
+	ts->irq_enabled = !follower;
 
 	mutex_lock(&ts->lock);
 	ili_query_live_info(ts);
@@ -1030,9 +1160,19 @@ static int ili9882n_spi_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(&spi->dev, ret, "input_register_device failed\n");
 
-	ts->report_enabled = true;
-	dev_info(&spi->dev, "registered %s (%ux%u, IRQ %d)\n",
-		 input->name, ts->panel_w, ts->panel_h, spi->irq);
+	if (follower) {
+		ts->panel_follower.funcs = &ili9882n_panel_follower_funcs;
+		ret = devm_drm_panel_add_follower(&spi->dev, &ts->panel_follower);
+		if (ret)
+			return dev_err_probe(&spi->dev, ret,
+					     "failed to add DRM panel follower\n");
+	} else {
+		ts->report_enabled = true;
+	}
+
+	dev_info(&spi->dev, "registered %s (%ux%u, IRQ %d%s)\n",
+		 input->name, ts->panel_w, ts->panel_h, spi->irq,
+		 follower ? ", panel-follower" : "");
 	return 0;
 }
 
@@ -1040,6 +1180,7 @@ static void ili9882n_spi_remove(struct spi_device *spi)
 {
 	struct ili9882n_ts *ts = spi_get_drvdata(spi);
 
+	cancel_work_sync(&ts->resume_work);
 	ts->report_enabled = false;
 }
 

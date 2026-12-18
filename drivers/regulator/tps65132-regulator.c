@@ -51,6 +51,8 @@ struct tps65132_reg_pdata {
 	struct gpio_desc *act_dis_gpiod;
 	unsigned int act_dis_time_us;
 	int ena_gpio_state;
+	unsigned int vsel;
+	bool vsel_valid;
 };
 
 struct tps65132_regulator {
@@ -68,6 +70,19 @@ static int tps65132_regulator_enable(struct regulator_dev *rdev)
 	if (!IS_ERR(rpdata->en_gpiod)) {
 		gpiod_set_value_cansleep(rpdata->en_gpiod, 1);
 		rpdata->ena_gpio_state = 1;
+	}
+
+	/*
+	 * Some compatible dual-bias ICs (e.g. OCP2130) reset volatile voltage
+	 * registers when shut down via ENP/ENN; restore the target voltage after
+	 * re-enabling the output.
+	 */
+	if (rpdata->vsel_valid) {
+		usleep_range(1000, 1500);
+		ret = regulator_set_voltage_sel_regmap(rdev, rpdata->vsel);
+		if (ret < 0)
+			dev_warn(tps->dev, "Failed to restore voltage sel %u: %d\n",
+				 rpdata->vsel, ret);
 	}
 
 	/* Hardware automatically enable discharge bit in enable */
@@ -117,6 +132,23 @@ static int tps65132_regulator_is_enabled(struct regulator_dev *rdev)
 	return 1;
 }
 
+static int tps65132_regulator_set_voltage_sel(struct regulator_dev *rdev,
+					      unsigned int selector)
+{
+	struct tps65132_regulator *tps = rdev_get_drvdata(rdev);
+	int id = rdev_get_id(rdev);
+	struct tps65132_reg_pdata *rpdata = &tps->reg_pdata[id];
+	int ret;
+
+	ret = regulator_set_voltage_sel_regmap(rdev, selector);
+	if (!ret) {
+		rpdata->vsel = selector;
+		rpdata->vsel_valid = true;
+	}
+
+	return ret;
+}
+
 static const struct regulator_ops tps65132_regulator_ops = {
 	.enable = tps65132_regulator_enable,
 	.disable = tps65132_regulator_disable,
@@ -124,7 +156,7 @@ static const struct regulator_ops tps65132_regulator_ops = {
 	.list_voltage = regulator_list_voltage_linear,
 	.map_voltage = regulator_map_voltage_linear,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
-	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+	.set_voltage_sel = tps65132_regulator_set_voltage_sel,
 	.set_active_discharge = regulator_set_active_discharge_regmap,
 };
 

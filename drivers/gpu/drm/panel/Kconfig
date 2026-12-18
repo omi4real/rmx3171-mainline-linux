@@ -427,6 +427,18 @@ config DRM_PANEL_ILITEK_ILI9881C
 	  Say Y if you want to enable support for panels based on the
 	  Ilitek ILI9881c controller.
 
+config DRM_PANEL_ILITEK_ILI9882N
+	tristate "Ilitek ILI9882N-based DSI panels"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y if you want to enable support for panels based on the
+	  Ilitek ILI9882N TDDI controller, such as the TXD 720x1600
+	  panel found on the Realme Narzo 30A.
+
+	  If M is selected the module will be called panel-ilitek-ili9882n.
+
 config DRM_PANEL_ILITEK_ILI9882T
 	tristate "Ilitek ILI9882t-based panels"
 	depends on OF
