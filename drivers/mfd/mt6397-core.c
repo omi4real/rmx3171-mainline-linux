@@ -86,6 +86,12 @@ static const struct resource mt6358_gauge_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_FG_ZCV, "ZCV"),
 };
 
+static const struct resource mt6358_accdet_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_ACCDET, "accdet_irq"),
+	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_ACCDET_EINT0, "accdet_eint0"),
+	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_ACCDET_EINT1, "accdet_eint1"),
+};
+
 static const struct resource mt6359_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6359_IRQ_PWRKEY, "powerkey"),
 	DEFINE_RES_IRQ_NAMED(MT6359_IRQ_HOMEKEY, "homekey"),
@@ -169,6 +175,8 @@ static const struct mfd_cell mt6358_devs[] = {
 	MFD_CELL_OF("mt6358-rtc", mt6358_rtc_resources, NULL, 0, 0, "mediatek,mt6358-rtc"),
 	MFD_CELL_OF("mt6358-sound", NULL, NULL, 0, 0, "mediatek,mt6358-sound"),
 	MFD_CELL_OF("mt6358-keys", mt6358_keys_resources, NULL, 0, 0, "mediatek,mt6358-keys"),
+	MFD_CELL_OF("mt6358-accdet", mt6358_accdet_resources, NULL, 0, 0,
+		    "mediatek,mt6358-accdet"),
 	MFD_CELL_OF("mt6358-gauge", mt6358_gauge_resources, NULL, 0, 0,
 		    "mediatek,mt6358-gauge"),
 };
