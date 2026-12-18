@@ -203,6 +203,26 @@
 		};
 	};
 
+	sia8101: speaker-amp {
+		compatible = "si,sia8101";
+		enable-gpios = <&pio 160 GPIO_ACTIVE_HIGH>;
+		si,owi-mode = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sia81xx_gpio_l>;
+		sound-name-prefix = "SpkrLeft";
+	};
+
+	sound {
+		compatible = "mediatek,mt6768-sound";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&mt6358codec>;
+		mediatek,accdet = <&mt6358accdet>;
+		audio-aux-devs = <&sia8101>, <&mt6358accdet>;
+		audio-routing = "SpkrLeft IN", "LINEOUT L",
+				"Speaker", "SpkrLeft SPKR";
+		status = "okay";
+	};
+
 	thermal-zones {
 		ap-thermal {
 			polling-delay-passive = <500>;
@@ -320,6 +340,26 @@
 		io-channels = <&auxadc 1>;
 		#thermal-sensor-cells = <0>;
 	};
+};
+
+&afe {
+	pinctrl-0 = <&aud_clk_mosi_off>;
+	pinctrl-1 = <&aud_clk_mosi_on>;
+	pinctrl-2 = <&aud_clk_miso_off>;
+	pinctrl-3 = <&aud_clk_miso_on>;
+	pinctrl-4 = <&aud_dat_mosi_off>;
+	pinctrl-5 = <&aud_dat_mosi_on>;
+	pinctrl-6 = <&aud_dat_miso_off>;
+	pinctrl-7 = <&aud_dat_miso_on>;
+	pinctrl-names = "aud_clk_mosi_off",
+			"aud_clk_mosi_on",
+			"aud_clk_miso_off",
+			"aud_clk_miso_on",
+			"aud_dat_mosi_off",
+			"aud_dat_mosi_on",
+			"aud_dat_miso_off",
+			"aud_dat_miso_on";
+	status = "okay";
 };
 
 /*
@@ -596,7 +636,6 @@
 	status = "okay";
 };
 
-/* TODO: Wire &afe and sound card once SIA8101 speaker PA is supported */
 &mt6358codec {
 	Avdd-supply = <&mt6358_vaud28_reg>;
 	status = "okay";
@@ -664,6 +703,71 @@
 };
 
 &pio {
+	aud_clk_miso_off: aud-clk-miso-off-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO140__FUNC_GPIO140>,
+				 <PINMUX_GPIO141__FUNC_GPIO141>;
+		};
+	};
+
+	aud_clk_miso_on: aud-clk-miso-on-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO140__FUNC_AUD_CLK_MISO>,
+				 <PINMUX_GPIO141__FUNC_AUD_SYNC_MISO>;
+			drive-strength = <4>;
+		};
+	};
+
+	aud_clk_mosi_off: aud-clk-mosi-off-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO136__FUNC_GPIO136>,
+				 <PINMUX_GPIO137__FUNC_GPIO137>;
+		};
+	};
+
+	aud_clk_mosi_on: aud-clk-mosi-on-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO136__FUNC_AUD_CLK_MOSI>,
+				 <PINMUX_GPIO137__FUNC_AUD_SYNC_MOSI>;
+			drive-strength = <4>;
+		};
+	};
+
+	aud_dat_miso_off: aud-dat-miso-off-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO142__FUNC_GPIO142>,
+				 <PINMUX_GPIO143__FUNC_GPIO143>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_on: aud-dat-miso-on-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO142__FUNC_AUD_DAT_MISO0>,
+				 <PINMUX_GPIO143__FUNC_AUD_DAT_MISO1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_off: aud-dat-mosi-off-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO138__FUNC_GPIO138>,
+				 <PINMUX_GPIO139__FUNC_GPIO139>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_on: aud-dat-mosi-on-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO138__FUNC_AUD_DAT_MOSI0>,
+				 <PINMUX_GPIO139__FUNC_AUD_DAT_MOSI1>;
+			drive-strength = <4>;
+		};
+	};
+
 	flashlight_pins: flashlight-pins {
 		pins-hwen {
 			pinmux = <PINMUX_GPIO152__FUNC_GPIO152>;
@@ -847,6 +951,14 @@
 		};
 	};
 
+	sia81xx_gpio_l: sia81xx-gpio-l-pins {
+		pins-en {
+			pinmux = <PINMUX_GPIO160__FUNC_GPIO160>;
+			slew-rate = <1>;
+			bias-disable;
+		};
+	};
+
 	sim_pins: sim-pins {
 		pins-cd {
 			pinmux = <PINMUX_GPIO46__FUNC_MD_INT2_C2K_UIM1_HOT_PLUG>,
@@ -909,6 +1021,11 @@
 
 &pmic {
 	interrupts-extended = <&pio 144 IRQ_TYPE_LEVEL_HIGH>;
+
+	mt6358accdet: accdet {
+		compatible = "mediatek,mt6358-accdet";
+		mediatek,micbias-vol = <7>;
+	};
 };
 
 &pwrap {
