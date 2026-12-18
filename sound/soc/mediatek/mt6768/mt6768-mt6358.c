@@ -16,9 +16,12 @@
 #include "mt6768-afe-common.h"
 #include "../common/mtk-afe-platform-driver.h"
 #include "../../codecs/mt6358.h"
+#include "../../codecs/mt6358-accdet.h"
 
 struct mt6768_mt6358_priv {
 	struct snd_soc_jack headset_jack;
+	struct device_node *accdet_node;
+	bool has_i2s_spk;
 };
 
 static int mt6768_mt6358_codec_init(struct snd_soc_pcm_runtime *rtd)
@@ -307,12 +310,67 @@ static const struct snd_soc_dapm_route mt6768_mt6358_dapm_routes[] = {
 	{"AIN0", NULL, "Internal Mic"},
 	{"AIN1", NULL, "Headset Mic"},
 	{"AIN2", NULL, "Internal Mic"},
+};
+
+static const struct snd_soc_dapm_route mt6768_mt6358_i2s_spk_routes[] = {
 	{"Speaker", NULL, "SPK"},
 };
+
+static int mt6768_mt6358_late_probe(struct snd_soc_card *card)
+{
+	struct mt6768_mt6358_priv *priv = snd_soc_card_get_drvdata(card);
+	struct snd_soc_component *comp;
+	int ret;
+
+	if (priv->has_i2s_spk) {
+		ret = snd_soc_dapm_add_routes(snd_soc_card_to_dapm(card),
+					      mt6768_mt6358_i2s_spk_routes,
+					      ARRAY_SIZE(mt6768_mt6358_i2s_spk_routes));
+		if (ret)
+			return ret;
+	}
+
+	if (!priv->accdet_node)
+		return 0;
+
+	for_each_card_auxs(card, comp) {
+		if (!comp->dev || comp->dev->of_node != priv->accdet_node)
+			continue;
+
+		ret = snd_soc_card_jack_new(card, "Headset", SND_JACK_HEADSET,
+					    &priv->headset_jack);
+		if (ret) {
+			dev_warn(card->dev, "Headset jack create failed: %d\n",
+				 ret);
+			return 0;
+		}
+
+		ret = snd_jack_add_new_kctl(priv->headset_jack.jack,
+					    "Headphone", SND_JACK_HEADPHONE);
+		if (ret)
+			dev_warn(card->dev,
+				 "Headphone jack kctl failed: %d\n", ret);
+
+		ret = snd_jack_add_new_kctl(priv->headset_jack.jack,
+					    "Headset Mic", SND_JACK_MICROPHONE);
+		if (ret)
+			dev_warn(card->dev,
+				 "Headset Mic jack kctl failed: %d\n", ret);
+
+		ret = mt6358_accdet_enable_jack_detect(comp,
+						       &priv->headset_jack);
+		if (ret)
+			dev_warn(card->dev, "ACCDET enable failed: %d\n", ret);
+		break;
+	}
+
+	return 0;
+}
 
 static struct snd_soc_card mt6768_mt6358_card = {
 	.name = "mt6768-sound",
 	.owner = THIS_MODULE,
+	.late_probe = mt6768_mt6358_late_probe,
 	.dai_link = mt6768_mt6358_dai_links,
 	.num_links = ARRAY_SIZE(mt6768_mt6358_dai_links),
 	.controls = mt6768_mt6358_snd_controls,
@@ -326,12 +384,18 @@ static struct snd_soc_card mt6768_mt6358_card = {
 static int mt6768_mt6358_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6768_mt6358_card;
-	struct device_node *platform_node, *codec_node, *speaker_node;
-	struct mt6768_mt6358_priv *priv;
+	struct device_node *platform_node, *codec_node;
+	struct device_node *speaker_node = NULL;
+	struct device_node *accdet_node = NULL;
+	struct mt6768_mt6358_priv *priv = NULL;
 	struct snd_soc_dai_link *dai_link;
 	int ret, i;
 
 	card->dev = &pdev->dev;
+	card->aux_dev = NULL;
+	card->num_aux_devs = 0;
+	card->of_dapm_routes = NULL;
+	card->num_of_dapm_routes = 0;
 
 	platform_node = of_parse_phandle(pdev->dev.of_node,
 					 "mediatek,platform", 0);
@@ -385,17 +449,34 @@ static int mt6768_mt6358_dev_probe(struct platform_device *pdev)
 		}
 	}
 
+	ret = snd_soc_of_parse_aux_devs(card, "audio-aux-devs");
+	if (ret)
+		goto out_codec;
+
+	if (of_property_present(pdev->dev.of_node, "audio-routing")) {
+		ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
+		if (ret)
+			goto out_codec;
+	}
+
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv) {
 		ret = -ENOMEM;
 		goto out_codec;
 	}
 
+	priv->has_i2s_spk = (speaker_node != NULL);
+	accdet_node = of_parse_phandle(pdev->dev.of_node, "mediatek,accdet", 0);
+	priv->accdet_node = accdet_node;
+
 	snd_soc_card_set_drvdata(card, priv);
 
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
 
 out_codec:
+	if (priv)
+		priv->accdet_node = NULL;
+	of_node_put(accdet_node);
 	of_node_put(speaker_node);
 	of_node_put(codec_node);
 out_platform:
