@@ -405,8 +405,8 @@
 };
 
 &dvfsrc {
-	/* TODO: Re-enable once TF-A DVFSRC support is verified on RMX3171 */
-	status = "disabled";
+	/* Built as module in Milestone 3B Build 1 for safe TF-A DVFSRC verification */
+	status = "okay";
 };
 
 /*
@@ -464,10 +464,10 @@
 
 /* Helio G85 (MT6769Z) 975/1000 MHz OPPs are present in mt6768.dtsi via opp-supported-hw */
 &gpu {
-	/* TODO: Re-enable GPU once &dvfsrc (vcore/interconnects) is supported */
+	/* Keep interconnects deleted until DVFSRC stock TF-A support is verified */
 	mali-supply = <&mt6358_vgpu_reg>;
 	/delete-property/ interconnects;
-	status = "disabled";
+	status = "okay";
 };
 
 &i2c0 {

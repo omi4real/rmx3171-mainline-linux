@@ -775,6 +775,10 @@ static int _read_bw(struct dev_pm_opp *new_opp, struct opp_table *opp_table,
 	if (!prop)
 		return -ENODEV;
 
+	/* Boards without interconnects skip OPP bandwidth entries cleanly. */
+	if (!opp_table->path_count)
+		return -ENODEV;
+
 	count = prop->length / sizeof(u32);
 	if (opp_table->path_count != count) {
 		pr_err("%s: Mismatch between %s and paths (%d %d)\n",

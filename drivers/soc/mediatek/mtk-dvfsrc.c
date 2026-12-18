@@ -97,6 +97,7 @@ struct dvfsrc_soc_data {
 	const u8 *bw_units;
 	const bool has_emi_ddr;
 	const struct dvfsrc_opp_desc *opps_desc;
+	u32 num_opps_desc;
 	u32 (*calc_dram_bw)(struct mtk_dvfsrc *dvfsrc, enum mtk_dvfsrc_bw_type type, u64 bw);
 	u32 (*get_target_level)(struct mtk_dvfsrc *dvfsrc);
 	u32 (*get_current_level)(struct mtk_dvfsrc *dvfsrc);
@@ -747,6 +748,9 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
 		      0, 0, 0, 0, 0, 0, &ares);
+	dev_info(&pdev->dev,
+		 "DVFSRC INIT SMC: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		 ares.a0, ares.a1, ares.a2, ares.a3);
 	if (ares.a0)
 		return dev_err_probe(&pdev->dev, -EINVAL, "DVFSRC init failed: %lu\n", ares.a0);
 
@@ -759,6 +763,12 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	} else {
+		if (!dvfsrc->dvd->opps_desc || dvfsrc->dram_type < 0 ||
+		    (u32)dvfsrc->dram_type >= dvfsrc->dvd->num_opps_desc)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "Unsupported DRAM type: %d (max %u)\n",
+					     dvfsrc->dram_type,
+					     dvfsrc->dvd->num_opps_desc);
 		dvfsrc->curr_opps = &dvfsrc->dvd->opps_desc[dvfsrc->dram_type];
 	}
 	platform_set_drvdata(pdev, dvfsrc);
@@ -770,6 +780,9 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 	/* Everything is set up - make it run! */
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
 		      0, 0, 0, 0, 0, 0, &ares);
+	dev_info(&pdev->dev,
+		 "DVFSRC START SMC: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		 ares.a0, ares.a1, ares.a2, ares.a3);
 	if (ares.a0 & BIT(0))
 		return dev_err_probe(&pdev->dev, -EINVAL, "Cannot start DVFSRC: %lu\n", ares.a0);
 
@@ -828,6 +841,7 @@ static const struct dvfsrc_opp_desc dvfsrc_opp_mt6768_desc[] = {
 
 static const struct dvfsrc_soc_data mt6768_data = {
 	.opps_desc = dvfsrc_opp_mt6768_desc,
+	.num_opps_desc = ARRAY_SIZE(dvfsrc_opp_mt6768_desc),
 	.regs = dvfsrc_mt6768_regs,
 	.calc_dram_bw = dvfsrc_calc_dram_bw_v1,
 	.get_target_level = dvfsrc_get_target_level_v1,
@@ -863,6 +877,7 @@ static const struct dvfsrc_opp_desc dvfsrc_opp_mt6893_desc[] = {
 
 static const struct dvfsrc_soc_data mt6893_data = {
 	.opps_desc = dvfsrc_opp_mt6893_desc,
+	.num_opps_desc = ARRAY_SIZE(dvfsrc_opp_mt6893_desc),
 	.regs = dvfsrc_mt8195_regs,
 	.get_target_level = dvfsrc_get_target_level_v2,
 	.get_current_level = dvfsrc_get_current_level_v2,
@@ -904,6 +919,7 @@ static const struct dvfsrc_opp_desc dvfsrc_opp_mt8183_desc[] = {
 
 static const struct dvfsrc_soc_data mt8183_data = {
 	.opps_desc = dvfsrc_opp_mt8183_desc,
+	.num_opps_desc = ARRAY_SIZE(dvfsrc_opp_mt8183_desc),
 	.regs = dvfsrc_mt8183_regs,
 	.calc_dram_bw = dvfsrc_calc_dram_bw_v1,
 	.get_target_level = dvfsrc_get_target_level_v1,
@@ -936,6 +952,7 @@ static const struct dvfsrc_opp_desc dvfsrc_opp_mt8195_desc[] = {
 
 static const struct dvfsrc_soc_data mt8195_data = {
 	.opps_desc = dvfsrc_opp_mt8195_desc,
+	.num_opps_desc = ARRAY_SIZE(dvfsrc_opp_mt8195_desc),
 	.regs = dvfsrc_mt8195_regs,
 	.calc_dram_bw = dvfsrc_calc_dram_bw_v1,
 	.get_target_level = dvfsrc_get_target_level_v2,
