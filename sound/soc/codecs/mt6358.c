@@ -316,6 +316,46 @@ static void headset_volume_ramp(struct mt6358_priv *priv, int from, int to)
 	}
 }
 
+static int mt6358_get_volsw(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct mt6358_priv *priv = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc =
+			(struct soc_mixer_control *)kcontrol->private_value;
+
+	switch (mc->reg) {
+	case MT6358_ZCD_CON2:
+		ucontrol->value.integer.value[0] =
+			clamp_t(int,
+				mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL],
+				0, mc->max);
+		ucontrol->value.integer.value[1] =
+			clamp_t(int,
+				mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR],
+				0, mc->max);
+		return 0;
+	case MT6358_ZCD_CON1:
+		ucontrol->value.integer.value[0] =
+			clamp_t(int,
+				mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL],
+				0, mc->max);
+		ucontrol->value.integer.value[1] =
+			clamp_t(int,
+				mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR],
+				0, mc->max);
+		return 0;
+	case MT6358_ZCD_CON3:
+		ucontrol->value.integer.value[0] =
+			clamp_t(int,
+				mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL],
+				0, mc->max);
+		return 0;
+	default:
+		return snd_soc_get_volsw(kcontrol, ucontrol);
+	}
+}
+
 static int mt6358_put_volsw(struct snd_kcontrol *kcontrol,
 			    struct snd_ctl_elem_value *ucontrol)
 {
@@ -511,13 +551,13 @@ static const struct snd_kcontrol_new mt6358_snd_controls[] = {
 	/* dl pga gain */
 	SOC_DOUBLE_EXT_TLV("Headphone Volume",
 			   MT6358_ZCD_CON2, 0, 7, 0x12, 1,
-			   snd_soc_get_volsw, mt6358_put_volsw, playback_tlv),
+			   mt6358_get_volsw, mt6358_put_volsw, playback_tlv),
 	SOC_DOUBLE_EXT_TLV("Lineout Volume",
 			   MT6358_ZCD_CON1, 0, 7, 0x12, 1,
-			   snd_soc_get_volsw, mt6358_put_volsw, playback_tlv),
+			   mt6358_get_volsw, mt6358_put_volsw, playback_tlv),
 	SOC_SINGLE_EXT_TLV("Handset Volume",
 			   MT6358_ZCD_CON3, 0, 0x12, 1,
-			   snd_soc_get_volsw, mt6358_put_volsw, playback_tlv),
+			   mt6358_get_volsw, mt6358_put_volsw, playback_tlv),
 	/* ul pga gain */
 	SOC_DOUBLE_R_EXT_TLV("PGA Volume",
 			     MT6358_AUDENC_ANA_CON0, MT6358_AUDENC_ANA_CON1,
@@ -542,9 +582,9 @@ static int lo_in_mux_map_value[] = {
 };
 
 static SOC_VALUE_ENUM_SINGLE_DECL(lo_in_mux_map_enum,
-				  MT6358_AUDDEC_ANA_CON7,
-				  RG_AUDLOLMUXINPUTSEL_VAUDP15_SFT,
-				  RG_AUDLOLMUXINPUTSEL_VAUDP15_MASK,
+				  SND_SOC_NOPM,
+				  0,
+				  0x3,
 				  lo_in_mux_map,
 				  lo_in_mux_map_value);
 
@@ -1338,6 +1378,148 @@ static int mt_hp_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static int mt_lo_event(struct snd_soc_dapm_widget *w,
+		       struct snd_kcontrol *kcontrol,
+		       int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6358_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	dev_info(priv->dev, "%s(), event 0x%x, mux %u\n",
+		 __func__,
+		 event,
+		 snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]));
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* Reduce ESD resistance of AU_REFN */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON2, 0x4000);
+
+		/* Turn on DA_600K_NCP_VA18 */
+		regmap_write(priv->regmap, MT6358_AUDNCP_CLKDIV_CON1, 0x0001);
+		/* Set NCP clock as 604kHz // 26MHz/43 = 604KHz */
+		regmap_write(priv->regmap, MT6358_AUDNCP_CLKDIV_CON2, 0x002c);
+		/* Toggle RG_DIVCKS_CHG */
+		regmap_write(priv->regmap, MT6358_AUDNCP_CLKDIV_CON0, 0x0001);
+		/* Set NCP soft start mode as default mode: 100us */
+		regmap_write(priv->regmap, MT6358_AUDNCP_CLKDIV_CON4, 0x0003);
+		/* Enable NCP */
+		regmap_write(priv->regmap, MT6358_AUDNCP_CLKDIV_CON3, 0x0000);
+		usleep_range(250, 270);
+
+		/* Enable cap-less LDOs (1.5V) */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON14,
+				   0x1055, 0x1055);
+		/* Enable NV regulator (-1.2V) */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON15, 0x0001);
+		usleep_range(100, 120);
+
+		/* Disable AUD_ZCD */
+		hp_zcd_disable(priv);
+
+		/* Disable lineout short-circuit protection */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x1 << 4, 0x1 << 4);
+
+		/* Set LOLR/LOLL gain to -10dB */
+		regmap_write(priv->regmap, MT6358_ZCD_CON1, DL_GAIN_N_10DB_REG);
+
+		/* Enable IBIST */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON12, 0x0055);
+		/* Set HP DR bias current optimization, 010: 6uA */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON11, 0x4900);
+		/* Set HP & ZCD bias current optimization */
+		/* 01: ZCD: 4uA, HP/HS/LO: 5uA */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON12, 0x0055);
+		/* Set LO STB enhance circuits */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x1 << 8, 0x1 << 8);
+
+		/* Disable HP main CMFB loop */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON9, 0x0000);
+		/* Select CMFB resistor bulk to AC mode */
+		/* Select HS/LO cap size (6.5pF default) */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON10, 0x0000);
+
+		/* Enable LO driver bias circuits */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x1 << 1, 0x1 << 1);
+		/* Enable LO driver core circuits */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x1, 0x1);
+
+		/* Apply stored Lineout gain */
+		regmap_write(priv->regmap, MT6358_ZCD_CON1,
+			     (priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR] <<
+			      RG_AUDLORGAIN_SFT) |
+			     priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL]);
+
+		/* Enable AUD_CLK */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON13,
+				   0x1, 0x1);
+
+		/* Enable Audio DAC */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON0, 0x0009);
+		/* Enable low-noise mode of DAC */
+		regmap_write(priv->regmap, MT6358_AUDDEC_ANA_CON9, 0x0001);
+		/* Switch LOL MUX to audio DAC */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x3 << 2, 0x2 << 2);
+		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		/* Switch LOL MUX to open */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x3 << 2, 0x0 << 2);
+
+		/* Disable Audio DAC */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON0,
+				   0x000f, 0x0000);
+
+		/* Disable AUD_CLK */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON13,
+				   0x1, 0x0);
+
+		/* Decrease LO gain to minimum gain */
+		regmap_write(priv->regmap, MT6358_ZCD_CON1,
+			     DL_GAIN_N_40DB_REG);
+
+		/* Disable LO driver core circuits */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x1, 0x0);
+
+		/* Disable LO driver bias circuits */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON7,
+				   0x1 << 1, 0x0 << 1);
+
+		/* Disable HP aux CMFB loop */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON9,
+				   0xff << 8, 0x0);
+
+		/* Enable HP main CMFB Switch */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON9,
+				   0xff << 8, 0x2 << 8);
+
+		/* Disable IBIST */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON12,
+				   0x1 << 8, 0x1 << 8);
+
+		/* Disable NV regulator (-1.2V) */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON15,
+				   0x1, 0x0);
+		/* Disable cap-less LDOs (1.5V) */
+		regmap_update_bits(priv->regmap, MT6358_AUDDEC_ANA_CON14,
+				   0x1055, 0x0);
+		/* Disable NCP */
+		regmap_update_bits(priv->regmap, MT6358_AUDNCP_CLKDIV_CON3,
+				   0x1, 0x1);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
 static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol,
 			int event)
@@ -2034,7 +2216,11 @@ static const struct snd_soc_dapm_widget mt6358_dapm_widgets[] = {
 	SND_SOC_DAPM_DAC("DACR", NULL, SND_SOC_NOPM, 0, 0),
 
 	/* LOL */
-	SND_SOC_DAPM_MUX("LOL Mux", SND_SOC_NOPM, 0, 0, &lo_in_mux_control),
+	SND_SOC_DAPM_MUX_E("LOL Mux", SND_SOC_NOPM, 0, 0,
+			   &lo_in_mux_control,
+			   mt_lo_event,
+			   SND_SOC_DAPM_PRE_PMU |
+			   SND_SOC_DAPM_PRE_PMD),
 
 	SND_SOC_DAPM_SUPPLY("LO Stability Enh", MT6358_AUDDEC_ANA_CON7,
 			    RG_LOOUTPUTSTBENH_VAUDP15_SFT, 0, NULL, 0),
@@ -2388,6 +2574,13 @@ static int mt6358_platform_driver_probe(struct platform_device *pdev)
 	priv = devm_kzalloc_obj(&pdev->dev, struct mt6358_priv);
 	if (!priv)
 		return -ENOMEM;
+
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTR] = DL_GAIN_0DB;
 
 	dev_set_drvdata(&pdev->dev, priv);
 
