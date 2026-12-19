@@ -245,17 +245,25 @@ int mt6768_afe_enable_clock(struct mtk_base_afe *afe)
 	if (ret)
 		goto CLK_MUX_AUDIO_INTBUS_PARENT_ERR;
 
+	/*
+	 * CLK_AFE (AUDIO_TOP_CON0 bit 2) shares the audiosys syscon regmap
+	 * with AFE. Exit cache-only mode once bus clocks are enabled so CCF
+	 * can clear PDN_AFE in hardware.
+	 */
+	if (afe->regmap && !afe_priv->pm_runtime_bypass_reg_ctl)
+		regcache_cache_only(afe->regmap, false);
+
 	ret = clk_prepare_enable(afe_priv->clk[CLK_AFE]);
 	if (ret) {
 		dev_err(afe->dev, "%s clk_prepare_enable %s fail %d\n",
 			__func__, aud_clks[CLK_AFE], ret);
-		goto CLK_AFE_ERR;
+		if (afe->regmap && !afe_priv->pm_runtime_bypass_reg_ctl)
+			regcache_cache_only(afe->regmap, true);
+		goto CLK_MUX_AUDIO_INTBUS_PARENT_ERR;
 	}
 
 	return 0;
 
-CLK_AFE_ERR:
-	clk_disable_unprepare(afe_priv->clk[CLK_AFE]);
 CLK_MUX_AUDIO_INTBUS_PARENT_ERR:
 	mt6768_set_audio_int_bus_parent(afe, CLK_CLK26M);
 CLK_MUX_AUDIO_INTBUS_ERR:
@@ -273,6 +281,10 @@ void mt6768_afe_disable_clock(struct mtk_base_afe *afe)
 	struct mt6768_afe_private *afe_priv = afe->platform_priv;
 
 	clk_disable_unprepare(afe_priv->clk[CLK_AFE]);
+	if (afe->regmap && !afe_priv->pm_runtime_bypass_reg_ctl) {
+		regcache_cache_only(afe->regmap, true);
+		regcache_mark_dirty(afe->regmap);
+	}
 	mt6768_set_audio_int_bus_parent(afe, CLK_CLK26M);
 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIOINTBUS]);
 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIO]);

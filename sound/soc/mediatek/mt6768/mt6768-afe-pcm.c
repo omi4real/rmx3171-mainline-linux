@@ -910,9 +910,6 @@ static int mt6768_afe_runtime_suspend(struct device *dev)
 	/* clear all irq status */
 	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
 
-	regcache_cache_only(afe->regmap, true);
-	regcache_mark_dirty(afe->regmap);
-
 skip_regmap:
 	mt6768_afe_disable_clock(afe);
 	return 0;
