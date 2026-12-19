@@ -470,6 +470,9 @@ enum {
 #define VUL2_HD_ALIGN_SFT                             7
 #define VUL2_HD_ALIGN_MASK                            0x1
 #define VUL2_HD_ALIGN_MASK_SFT                        (0x1 << 7)
+#define VUL12_HD_ALIGN_SFT                            6
+#define VUL12_HD_ALIGN_MASK                           0x1
+#define VUL12_HD_ALIGN_MASK_SFT                       (0x1 << 6)
 #define VUL_HD_ALIGN_SFT                              5
 #define VUL_HD_ALIGN_MASK                             0x1
 #define VUL_HD_ALIGN_MASK_SFT                         (0x1 << 5)

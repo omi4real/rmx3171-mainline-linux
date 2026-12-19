@@ -428,6 +428,7 @@ static const struct snd_soc_dapm_route mt6768_memif_routes[] = {
 
 static const struct snd_soc_component_driver mt6768_afe_pcm_dai_component = {
 	.name = "mt6768-afe-pcm-dai",
+	.debugfs_prefix = "afe-dai",
 };
 
 static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
@@ -449,6 +450,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = DL1_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL1_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL1_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -478,6 +481,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = DL12_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL12_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL12_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -507,6 +512,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = DL2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL2_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -536,6 +543,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = DL3_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL3_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL3_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -566,6 +575,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = MOD_DAI_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = MOD_DAI_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = MOD_DAI_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -589,6 +600,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = VUL_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -615,6 +628,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = VUL_DATA2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL12_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL12_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -638,6 +653,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = VUL2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL2_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -661,6 +678,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = AWB_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = AWB_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = AWB_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -684,6 +703,8 @@ static const struct mtk_base_memif_data memif_data[MT6768_MEMIF_NUM] = {
 		.enable_shift = AWB2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = AWB2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = AWB2_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 		.msb_reg = -1,
@@ -878,8 +899,9 @@ static irqreturn_t mt6768_afe_irq_handler(int irq_id, void *dev)
 static int mt6768_afe_runtime_suspend(struct device *dev)
 {
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	struct mt6768_afe_private *afe_priv = afe->platform_priv;
 
-	if (!afe->regmap)
+	if (!afe->regmap || (afe_priv && afe_priv->pm_runtime_bypass_reg_ctl))
 		goto skip_regmap;
 
 	/* disable AFE */
@@ -899,13 +921,14 @@ skip_regmap:
 static int mt6768_afe_runtime_resume(struct device *dev)
 {
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	struct mt6768_afe_private *afe_priv = afe->platform_priv;
 	int ret;
 
 	ret = mt6768_afe_enable_clock(afe);
 	if (ret)
 		return ret;
 
-	if (!afe->regmap)
+	if (!afe->regmap || (afe_priv && afe_priv->pm_runtime_bypass_reg_ctl))
 		return 0;
 
 	regcache_cache_only(afe->regmap, false);

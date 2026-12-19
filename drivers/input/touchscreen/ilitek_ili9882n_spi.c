@@ -204,9 +204,9 @@ static int ili_spi_xfer_raw(struct ili9882n_ts *ts, const u8 *txbuf, unsigned in
 			return ret;
 
 		if (!ice && ts->spi_rx[1] != ILI_SPI_ACK) {
-			dev_info_ratelimited(ts->dev, "SPI ACK mismatch (len=%u): rx=%*ph\n",
-					     duplex_len, (int)min_t(unsigned int, duplex_len, 16),
-					     ts->spi_rx);
+			dev_dbg_ratelimited(ts->dev, "SPI ACK mismatch (len=%u): rx=%*ph\n",
+					    duplex_len, (int)min_t(unsigned int, duplex_len, 16),
+					    ts->spi_rx);
 			return -EAGAIN;
 		}
 
