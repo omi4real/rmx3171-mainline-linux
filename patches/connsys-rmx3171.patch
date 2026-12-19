@@ -19,3 +19,13 @@ index 0fde935..8b3b09c 100644
  		return dev_err_probe(&pdev->dev, -EOPNOTSUPP,
  				     "firmware does not provide EMI MPU services\n");
  	ret = mpu_configure(&pdev->dev, wmt_mem, 26, false, legacy);
+diff --git a/wlan/Kbuild b/wlan/Kbuild
+--- a/wlan/Kbuild
++++ b/wlan/Kbuild
+@@ -19,5 +19,6 @@ wlan_drv_gen4m_6768-objs := $(addprefix $(wlan_core)/,$(wlan_drv_gen4m_6768-objs
+ ccflags-y := $(filter-out -DCFG_MTK_WIFI_PLAT_ALPS=1 -DCFG_SUPPORT_MET_LOG=1,$(ccflags-y))
+ ccflags-y += -DCFG_MTK_WIFI_PLAT_ALPS=0 -DCFG_SUPPORT_MET_LOG=0
+ ccflags-y += -DCONFIG_MTK_WCN_MAINLINE=1 -Wno-macro-redefined
++ccflags-y += -DCFG_DEFAULT_DBG_LEVEL=0x3 -DCFG_SUPPORT_FULL2PARTIAL_SCAN=0
+
+ src := $(abspath $(wlan_src)/$(wlan_adaptor))
