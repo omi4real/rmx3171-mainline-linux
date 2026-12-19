@@ -65,8 +65,9 @@
 	};
 
 	/*
-	 * TODO: Narzo 30A has no ocp81373 on i2c6; rear flash uses GPIO152 (HWEN)
-	 * and GPIO153 (FLASH/PWM0), with GPIO21 on flash_light_temp_pin.
+	 * Rear flash LED (SGM3785-class 2-pin driver): GPIO152 = ENF (high-current
+	 * flash strobe with hardware timeout, kept low), GPIO153 = ENM (continuous
+	 * movie/torch enable with no timeout; GPIO21 is flash_light_temp_pin).
 	 */
 	gpio-leds {
 		compatible = "gpio-leds";
@@ -76,7 +77,7 @@
 		led-0 {
 			color = <LED_COLOR_ID_WHITE>;
 			function = LED_FUNCTION_TORCH;
-			gpios = <&pio 152 GPIO_ACTIVE_HIGH>;
+			gpios = <&pio 153 GPIO_ACTIVE_HIGH>;
 			default-state = "off";
 		};
 	};
@@ -510,11 +511,29 @@
 	};
 };
 
-/*
- * TODO: Sensors (BMA253 accel, STK33562 ALS/PS, AK09918 mag) are managed by SCP
- * (nanohub) on stock, sharing GPIO84/81 (i2c1) and GPIO85..88 (spi1). Probe exact
- * I2C/SPI addresses and IRQ GPIOs directly on AP buses after disabling SCP.
- */
+&i2c1 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	magnetometer@c {
+		compatible = "asahi-kasei,ak09918";
+		reg = <0x0c>;
+		vdd-supply = <&mt6358_vio18_reg>;
+		vid-supply = <&mt6358_vio18_reg>;
+	};
+
+	light-sensor@46 {
+		compatible = "sensortek,stk3335", "sensortek,stk3310";
+		reg = <0x46>;
+		interrupt-parent = <&pio>;
+		interrupts = <10 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-0 = <&light_sensor_pins>;
+		pinctrl-names = "default";
+		vdd-supply = <&mt6358_vio28_reg>;
+	};
+};
 
 &i2c5 {
 	clock-frequency = <400000>;
@@ -745,6 +764,14 @@
 };
 
 &pio {
+	accel_pins: accel-pins {
+		pins-int {
+			pinmux = <PINMUX_GPIO2__FUNC_GPIO2>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
 	aud_clk_miso_off: aud-clk-miso-off-pins {
 		pins-bus {
 			pinmux = <PINMUX_GPIO140__FUNC_GPIO140>,
@@ -811,8 +838,14 @@
 	};
 
 	flashlight_pins: flashlight-pins {
-		pins-hwen {
+		pins-strobe {
 			pinmux = <PINMUX_GPIO152__FUNC_GPIO152>;
+			output-low;
+			bias-pull-down;
+		};
+
+		pins-torch {
+			pinmux = <PINMUX_GPIO153__FUNC_GPIO153>;
 			output-low;
 			bias-pull-down;
 		};
@@ -822,6 +855,15 @@
 		pins-bus {
 			pinmux = <PINMUX_GPIO83__FUNC_SCL0>,
 				 <PINMUX_GPIO82__FUNC_SDA0>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	i2c1_pins: i2c1-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO84__FUNC_SCL1>,
+				 <PINMUX_GPIO81__FUNC_SDA1>;
 			bias-pull-up;
 			input-enable;
 		};
@@ -858,6 +900,14 @@
 			pinmux = <PINMUX_GPIO169__FUNC_GPIO169>,
 				 <PINMUX_GPIO165__FUNC_GPIO165>;
 			bias-disable;
+		};
+	};
+
+	light_sensor_pins: light-sensor-pins {
+		pins-int {
+			pinmux = <PINMUX_GPIO10__FUNC_GPIO10>;
+			input-enable;
+			bias-pull-up;
 		};
 	};
 
@@ -1017,6 +1067,23 @@
 		};
 	};
 
+	spi1_pins: spi1-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO86__FUNC_SPI1_A_CSB>,
+				 <PINMUX_GPIO87__FUNC_SPI1_A_MO>,
+				 <PINMUX_GPIO88__FUNC_SPI1_A_CLK>;
+			drive-strength = <4>;
+			bias-disable;
+		};
+
+		pins-mi {
+			pinmux = <PINMUX_GPIO85__FUNC_SPI1_A_MI>;
+			drive-strength = <4>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
 	spi2_pins: spi2-pins {
 		pins-bus {
 			pinmux = <PINMUX_GPIO25__FUNC_SPI2_CSB>,
@@ -1080,6 +1147,27 @@
 &pwrap {
 	pinctrl-0 = <&pwrap_pins>;
 	pinctrl-names = "default";
+};
+
+&spi1 {
+	pinctrl-0 = <&spi1_pins>;
+	pinctrl-names = "default";
+	mediatek,pad-select = <0>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	accel@0 {
+		compatible = "bosch,bma253";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		interrupt-parent = <&pio>;
+		interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+		pinctrl-0 = <&accel_pins>;
+		pinctrl-names = "default";
+		vdd-supply = <&mt6358_vio18_reg>;
+		vddio-supply = <&mt6358_vio18_reg>;
+	};
 };
 
 /* Ilitek ILI9882N SPI TDDI touchscreen (TP-only reset on GPIO23; keep GPIO45 untouched) */
