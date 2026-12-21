@@ -119,6 +119,12 @@
 			no-map;
 		};
 
+		/* 1.44 MiB modem non-cacheable shared memory (mblock-18-md_smem_ncache) */
+		md-smem-ncache@72000000 {
+			reg = <0 0x72000000 0 0x170000>;
+			no-map;
+		};
+
 		/* 64 KiB System Power Manager (SPM) firmware */
 		spm@77ff0000 {
 			reg = <0 0x77ff0000 0 0x10000>;
@@ -156,9 +162,30 @@
 			no-map;
 		};
 
+		/* 256 KiB preloader/LK boot log store (mblock-2-log_store) */
+		log-store@7ffc0000 {
+			reg = <0 0x7ffc0000 0 0x40000>;
+			no-map;
+		};
+
 		/* 6 MiB Sensor Hub (SCP) firmware */
 		scp@9f900000 {
 			reg = <0 0x9f900000 0 0x600000>;
+			no-map;
+		};
+
+		/* 64 KiB modem CCCI tag info memory (mblock-16-ccci_tag_mem) */
+		ccci-tag-mem@9fff0000 {
+			reg = <0 0x9fff0000 0 0x10000>;
+			no-map;
+		};
+
+		/*
+		 * 256 MiB modem MD1 firmware & EMI-MPU protected DRAM (mblock-17-ccci).
+		 * Stock LK preloads md1img here and locks subregions via hardware EMI MPU.
+		 */
+		ccci-md1@ae000000 {
+			reg = <0 0xae000000 0 0x10000000>;
 			no-map;
 		};
 
@@ -357,53 +384,62 @@
  */
 &cci {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 };
 
 &cpu0 {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu1 {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu2 {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu3 {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu4 {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu5 {
 	proc-supply = <&mt6358_vproc12_reg>;
+	sram-supply = <&mt6358_vsram_proc12_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu6 {
 	proc-supply = <&mt6358_vproc11_reg>;
+	sram-supply = <&mt6358_vsram_proc11_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
 
 &cpu7 {
 	proc-supply = <&mt6358_vproc11_reg>;
+	sram-supply = <&mt6358_vsram_proc11_reg>;
 	/delete-property/ interconnects;
 	/delete-property/ cpu-idle-states;
 };
@@ -1166,6 +1202,9 @@
 		pinctrl-names = "default";
 		vdd-supply = <&mt6358_vio18_reg>;
 		vddio-supply = <&mt6358_vio18_reg>;
+		mount-matrix = "0", "1", "0",
+			       "1", "0", "0",
+			       "0", "0", "-1";
 	};
 };
 
