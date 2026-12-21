@@ -39,9 +39,10 @@
 #define BQ25890_JEITA_POLL_INTERVAL	(5 * HZ)
 #define BQ25890_EXT_POWER_DEBOUNCE	msecs_to_jiffies(200)
 #define BQ25890_PD_RETRY_INTERVAL	(5 * HZ)
+#define BQ25890_HV_REENTRY_COOLDOWN	(30 * HZ)
 #define BQ25890_SUSPEND_STEPDOWN_MS	1000
 #define BQ25890_HV_DROP_VBAT_UV		4380000
-#define BQ25890_HV_ALLOW_VBAT_UV	4250000
+#define BQ25890_HV_ALLOW_VBAT_UV	4150000
 #define BQ25890_HV_ALLOW_TEMP_MC	40000
 #define BQ25890_SAFE_INIT_ICHG_UA	2048000
 #define BQ25890_SUSPEND_SAFE_ICHG_UA	1536000
@@ -175,6 +176,7 @@ struct bq25890_device {
 	u32 user_iinlim_ua;
 	unsigned int cooling_state;
 	bool hv_allowed;
+	bool hv_cooldown_active;
 	bool usb_overheat;
 	bool cold_halted;
 	bool hot_halted;
@@ -186,6 +188,7 @@ struct bq25890_device {
 	bool jeita_initialized;
 	const char *jeita_zone_name;
 	unsigned long last_pd_req_jiffies;
+	unsigned long hv_cooldown_until;
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	enum bq25890_chip_version chip_version;
@@ -1936,15 +1939,26 @@ static void bq25890_jeita_work(struct work_struct *work)
 		target_ichg_ua = min_t(u32, target_ichg_ua, BQ25890_SUSPEND_SAFE_ICHG_UA);
 	target_vreg_uv = min(bq->user_vreg_uv, jeita_vreg_uv);
 
+	if (!online)
+		bq->hv_cooldown_active = false;
+	else if (bq->hv_cooldown_active && time_after_eq(jiffies, bq->hv_cooldown_until))
+		bq->hv_cooldown_active = false;
+
 	if (online && !suspending && hv_ok && !halt && cstate == 0 &&
 	    bat_ok && usb_l_ok && usb_r_ok && vbat_uv > 0) {
 		if (prev_hv)
 			new_hv = (vbat_uv < BQ25890_HV_DROP_VBAT_UV);
 		else
-			new_hv = (vbat_uv <= BQ25890_HV_ALLOW_VBAT_UV &&
+			new_hv = (!bq->hv_cooldown_active &&
+				  vbat_uv <= BQ25890_HV_ALLOW_VBAT_UV &&
 				  bat_temp < BQ25890_HV_ALLOW_TEMP_MC);
 	} else {
 		new_hv = false;
+	}
+
+	if (online && prev_hv && !new_hv) {
+		bq->hv_cooldown_active = true;
+		bq->hv_cooldown_until = jiffies + BQ25890_HV_REENTRY_COOLDOWN;
 	}
 
 	ichg_idx = bq25890_find_idx(target_ichg_ua, TBL_ICHG);
@@ -2028,6 +2042,10 @@ static int bq25890_stepdown_for_sleep(struct bq25890_device *bq,
 	mutex_lock(&bq->lock);
 	if (chip_ok)
 		bq->state = chip_state;
+	if (bq->hv_allowed && bq->state.online && !bq->state.hiz) {
+		bq->hv_cooldown_active = true;
+		bq->hv_cooldown_until = jiffies + BQ25890_HV_REENTRY_COOLDOWN;
+	}
 	bq->hv_allowed = false;
 	bq->pd_retry_needed = false;
 	safe_ichg_ua = min3(bq->user_ichg_ua, (u32)BQ25890_SUSPEND_SAFE_ICHG_UA,
