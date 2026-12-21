@@ -7,10 +7,14 @@
 
 #include <linux/module.h>
 #include <linux/i2c.h>
+#include <linux/devm-helpers.h>
+#include <linux/limits.h>
 #include <linux/power_supply.h>
 #include <linux/power/bq25890_charger.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/sysfs.h>
+#include <linux/thermal.h>
 #include <linux/types.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -30,6 +34,23 @@
 #define PUMP_EXPRESS_START_DELAY	(5 * HZ)
 #define PUMP_EXPRESS_MAX_TRIES		6
 #define PUMP_EXPRESS_VBUS_MARGIN_uV	1000000
+
+#define BQ25890_JEITA_POLL_INTERVAL	(5 * HZ)
+#define BQ25890_HV_DROP_VBAT_UV		4380000
+#define BQ25890_HV_ALLOW_VBAT_UV	4250000
+#define BQ25890_HV_ALLOW_TEMP_MC	40000
+#define BQ25890_SAFE_INIT_ICHG_UA	2048000
+#define BQ25890_TEMP_UNKNOWN_ICHG_UA	1536000
+#define BQ25890_USB_OVERHEAT_TRIP_MC	57000
+#define BQ25890_USB_OVERHEAT_CLEAR_MC	52000
+#define BQ25890_HOT_HALT_TRIP_MC	53000
+#define BQ25890_HOT_HALT_CLEAR_MC	50000
+
+static const u32 bq25890_cooling_ichg_tbl[] = {
+	UINT_MAX, 2048000, 1536000, 1024000, 512000
+};
+
+#define BQ25890_MAX_COOLING_STATE	(ARRAY_SIZE(bq25890_cooling_ichg_tbl) - 1)
 
 enum bq25890_chip_version {
 	BQ25890,
@@ -109,6 +130,7 @@ struct bq25890_device {
 	struct device *dev;
 	struct power_supply *charger;
 	struct power_supply *secondary_chrg;
+	struct power_supply *supplier_psy;
 	struct power_supply_desc desc;
 	char name[28]; /* "bq25890-charger-%d" */
 	int id;
@@ -117,7 +139,13 @@ struct bq25890_device {
 	struct notifier_block usb_nb;
 	struct work_struct usb_work;
 	struct delayed_work pump_express_work;
+	struct delayed_work jeita_work;
 	unsigned long usb_event;
+
+	struct thermal_cooling_device *cdev;
+	struct thermal_zone_device *bat_tz;
+	struct thermal_zone_device *usb_l_tz;
+	struct thermal_zone_device *usb_r_tz;
 
 	struct regmap *rmap;
 	struct regmap_field *rmap_fields[F_MAX_FIELDS];
@@ -125,6 +153,22 @@ struct bq25890_device {
 	bool skip_reset;
 	bool read_back_init_data;
 	bool force_hiz;
+	bool has_monitored_battery;
+	bool pd_online;
+	int pd_usb_type;
+	u32 pd_voltage_uv;
+	u32 pd_current_ua;
+	u32 user_ichg_ua;
+	u32 user_vreg_uv;
+	unsigned int cooling_state;
+	bool hv_allowed;
+	bool usb_overheat;
+	bool hot_halted;
+	bool chg_halted;
+	bool pd_retry_needed;
+	bool jeita_initialized;
+	const char *jeita_zone_name;
+	unsigned long last_dpdm_jiffies;
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	enum bq25890_chip_version chip_version;
@@ -565,6 +609,40 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 		val->intval = bq25890_find_val(ret, TBL_IINLIM);
 		break;
 
+	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
+		ret = bq25890_field_read(bq, F_VINDPM);
+		if (ret < 0)
+			return ret;
+
+		val->intval = bq25890_find_val(ret, TBL_VBUSV);
+		break;
+
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		if (bq->pd_online) {
+			val->intval = bq->pd_usb_type;
+			break;
+		}
+		ret = bq25890_field_read(bq, F_VBUS_STAT);
+		if (ret < 0)
+			return ret;
+		switch (ret) {
+		case 1:
+			val->intval = POWER_SUPPLY_USB_TYPE_SDP;
+			break;
+		case 2:
+			val->intval = POWER_SUPPLY_USB_TYPE_CDP;
+			break;
+		case 3:
+		case 4:
+		case 6:
+			val->intval = POWER_SUPPLY_USB_TYPE_DCP;
+			break;
+		default:
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			break;
+		}
+		break;
+
 	case POWER_SUPPLY_PROP_CURRENT_NOW:	/* I_BAT now */
 		/*
 		 * This is ADC-sampled immediate charge current supplied
@@ -694,10 +772,24 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		maxval = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+		if (bq->has_monitored_battery) {
+			mutex_lock(&bq->lock);
+			bq->user_ichg_ua = clamp_t(int, val->intval, 0, maxval);
+			mutex_unlock(&bq->lock);
+			mod_delayed_work(system_power_efficient_wq, &bq->jeita_work, 0);
+			return 0;
+		}
 		lval = bq25890_find_idx(min(val->intval, maxval), TBL_ICHG);
 		return bq25890_field_write(bq, F_ICHG, lval);
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		maxval = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
+		if (bq->has_monitored_battery) {
+			mutex_lock(&bq->lock);
+			bq->user_vreg_uv = clamp_t(int, val->intval, 3840000, maxval);
+			mutex_unlock(&bq->lock);
+			mod_delayed_work(system_power_efficient_wq, &bq->jeita_work, 0);
+			return 0;
+		}
 		lval = bq25890_find_idx(min(val->intval, maxval), TBL_VREG);
 		return bq25890_field_write(bq, F_VREG, lval);
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
@@ -740,12 +832,78 @@ static int bq25890_charger_get_scaled_iinlim_regval(struct bq25890_device *bq,
 	return bq25890_find_idx(iinlim_ua, TBL_IINLIM);
 }
 
+static void bq25890_update_pd_supplier(struct bq25890_device *bq)
+{
+	union power_supply_propval online_val = {0}, type_val = {0};
+	union power_supply_propval curr_val = {0}, volt_val = {0};
+	int ret, vbus_stat;
+	bool pd_on = false;
+	int pd_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	u32 pd_uv = 0, pd_ua = 0;
+
+	if (!bq->supplier_psy)
+		return;
+
+	ret = power_supply_get_property(bq->supplier_psy,
+					POWER_SUPPLY_PROP_ONLINE, &online_val);
+	if (ret || online_val.intval <= 0)
+		goto update_fields;
+
+	ret = power_supply_get_property(bq->supplier_psy,
+					POWER_SUPPLY_PROP_USB_TYPE, &type_val);
+	if (ret)
+		return;
+
+	power_supply_get_property(bq->supplier_psy,
+				  POWER_SUPPLY_PROP_CURRENT_MAX, &curr_val);
+	power_supply_get_property(bq->supplier_psy,
+				  POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt_val);
+
+	if (type_val.intval == POWER_SUPPLY_USB_TYPE_PD ||
+	    type_val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS) {
+		u32 target_ua = clamp_t(int, curr_val.intval, 500000, 3000000);
+		int regval = bq25890_charger_get_scaled_iinlim_regval(bq, target_ua);
+
+		pd_on = true;
+		pd_type = type_val.intval;
+		pd_uv = volt_val.intval;
+		pd_ua = curr_val.intval;
+		bq25890_field_write(bq, F_IINLIM, regval);
+	} else if (type_val.intval == POWER_SUPPLY_USB_TYPE_C &&
+		   curr_val.intval >= 1500000) {
+		vbus_stat = bq25890_field_read(bq, F_VBUS_STAT);
+		if (vbus_stat == 0 || vbus_stat == 5) {
+			u32 target_ua = min_t(u32, curr_val.intval, 3000000);
+			int regval = bq25890_charger_get_scaled_iinlim_regval(bq, target_ua);
+
+			bq25890_field_write(bq, F_IINLIM, regval);
+		}
+	}
+	/* Otherwise preserve BQ25890H hardware BC1.2/Non-Standard 2.4A detection on USB-A bricks */
+
+update_fields:
+	mutex_lock(&bq->lock);
+	bq->pd_online = pd_on;
+	bq->pd_usb_type = pd_type;
+	bq->pd_voltage_uv = pd_uv;
+	bq->pd_current_ua = pd_ua;
+	mutex_unlock(&bq->lock);
+}
+
 /* On the BQ25892 try to get charger-type info from our supplier */
 static void bq25890_charger_external_power_changed(struct power_supply *psy)
 {
 	struct bq25890_device *bq = power_supply_get_drvdata(psy);
 	union power_supply_propval val;
 	int input_current_limit, ret;
+
+	if (bq->chip_version == BQ25890) {
+		bq25890_update_pd_supplier(bq);
+		if (bq->has_monitored_battery)
+			mod_delayed_work(system_power_efficient_wq, &bq->jeita_work, 0);
+		power_supply_changed(psy);
+		return;
+	}
 
 	if (bq->chip_version != BQ25892)
 		return;
@@ -849,6 +1007,8 @@ static irqreturn_t __bq25890_handle_irq(struct bq25890_device *bq)
 	}
 
 	bq->state = new_state;
+	if (bq->has_monitored_battery && new_state.online && !new_state.hiz)
+		mod_delayed_work(system_power_efficient_wq, &bq->jeita_work, 0);
 	power_supply_changed(bq->charger);
 
 	return IRQ_HANDLED;
@@ -970,6 +1130,20 @@ static int bq25890_hw_init(struct bq25890_device *bq)
 	if (ret)
 		return ret;
 
+	/*
+	 * Start with HV negotiation disabled and a conservative charge current
+	 * until software JEITA confirms valid real battery/USB thermistor readings.
+	 */
+	if (bq->has_monitored_battery) {
+		u32 init_ichg = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+		u8 safe_idx = bq25890_find_idx(min_t(u32, init_ichg, BQ25890_SAFE_INIT_ICHG_UA),
+					       TBL_ICHG);
+
+		bq25890_field_write(bq, F_HVDCP_EN, 0);
+		bq25890_field_write(bq, F_MAXC_EN, 0);
+		bq25890_field_write(bq, F_ICHG, safe_idx);
+	}
+
 	ret = bq25890_get_chip_state(bq, &bq->state);
 	if (ret < 0) {
 		dev_dbg(bq->dev, "Get state failed %d\n", ret);
@@ -1000,6 +1174,8 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
+	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_TEMP,
@@ -1011,6 +1187,12 @@ static char *bq25890_charger_supplied_to[] = {
 
 static const struct power_supply_desc bq25890_power_supply_desc = {
 	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS),
 	.properties = bq25890_power_supply_props,
 	.num_properties = ARRAY_SIZE(bq25890_power_supply_props),
 	.get_property = bq25890_power_supply_get_property,
@@ -1019,11 +1201,54 @@ static const struct power_supply_desc bq25890_power_supply_desc = {
 	.external_power_changed	= bq25890_charger_external_power_changed,
 };
 
+static ssize_t vbus_voltage_uv_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct bq25890_device *bq = power_supply_get_drvdata(to_power_supply(dev));
+	int vbus = bq25890_get_vbus_voltage(bq);
+
+	if (vbus < 0)
+		return vbus;
+
+	return sysfs_emit(buf, "%d\n", vbus);
+}
+
+static ssize_t jeita_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct bq25890_device *bq = power_supply_get_drvdata(to_power_supply(dev));
+	const char *zone;
+	bool hv, halted;
+	unsigned int cstate;
+
+	mutex_lock(&bq->lock);
+	zone = bq->jeita_zone_name ? bq->jeita_zone_name : "DISABLED";
+	hv = bq->hv_allowed;
+	halted = bq->chg_halted;
+	cstate = bq->cooling_state;
+	mutex_unlock(&bq->lock);
+
+	return sysfs_emit(buf, "zone=%s hv_allowed=%d cooling_state=%u halted=%d\n",
+			  zone, hv, cstate, halted);
+}
+
+static DEVICE_ATTR_RO(vbus_voltage_uv);
+static DEVICE_ATTR_RO(jeita_state);
+
+static struct attribute *bq25890_sysfs_attrs[] = {
+	&dev_attr_vbus_voltage_uv.attr,
+	&dev_attr_jeita_state.attr,
+	NULL
+};
+
+ATTRIBUTE_GROUPS(bq25890_sysfs);
+
 static int bq25890_power_supply_init(struct bq25890_device *bq)
 {
 	struct power_supply_config psy_cfg = {
 		.drv_data = bq,
 		.fwnode = dev_fwnode(bq->dev),
+		.attr_grp = bq25890_sysfs_groups,
 	};
 
 	/* Get ID for the device */
@@ -1462,6 +1687,266 @@ static void bq25890_non_devm_cleanup(void *data)
 	}
 }
 
+static int bq25890_read_tz_temp(struct thermal_zone_device **tz_slot,
+				const char *name, int *temp_mc)
+{
+	struct thermal_zone_device *tz = *tz_slot;
+
+	if (!tz) {
+		tz = thermal_zone_get_zone_by_name(name);
+		if (IS_ERR(tz))
+			return PTR_ERR(tz);
+		*tz_slot = tz;
+	}
+
+	return thermal_zone_get_temp(tz, temp_mc);
+}
+
+static void bq25890_jeita_work(struct work_struct *work)
+{
+	struct bq25890_device *bq =
+		container_of(work, struct bq25890_device, jeita_work.work);
+	int bat_temp = 0, usb_l_temp = 0, usb_r_temp = 0;
+	bool bat_ok, usb_l_ok, usb_r_ok;
+	int batv_raw, vbat_uv = 0, vbus_uv = 0;
+	u32 jeita_ichg_ua, jeita_vreg_uv, target_ichg_ua, target_vreg_uv;
+	bool hv_ok = false, halt = false, new_hv = false;
+	bool online, prev_hv, prev_halt, state_changed = false;
+	bool pd_online, need_pd_update = false, need_dpdm_drop = false;
+	u32 pd_voltage_uv;
+	const char *zone, *prev_zone;
+	u8 ichg_idx, vreg_idx;
+	union power_supply_propval pval;
+
+	if (!bq->has_monitored_battery)
+		return;
+
+	bool pd_on_snap;
+	u32 cur_pd_uv = 0;
+	bool cur_pd_uv_ok = false;
+
+	bat_ok = (bq25890_read_tz_temp(&bq->bat_tz, "battery-thermal", &bat_temp) == 0);
+	usb_l_ok = (bq25890_read_tz_temp(&bq->usb_l_tz, "usb-l-thermal", &usb_l_temp) == 0);
+	usb_r_ok = (bq25890_read_tz_temp(&bq->usb_r_tz, "usb-r-thermal", &usb_r_temp) == 0);
+
+	batv_raw = bq25890_field_read(bq, F_BATV);
+	if (batv_raw >= 0)
+		vbat_uv = 2304000 + batv_raw * 20000;
+
+	mutex_lock(&bq->lock);
+	pd_on_snap = bq->pd_online;
+	mutex_unlock(&bq->lock);
+
+	if (bq->supplier_psy && pd_on_snap) {
+		if (power_supply_get_property(bq->supplier_psy,
+					      POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval) == 0) {
+			cur_pd_uv = pval.intval;
+			cur_pd_uv_ok = true;
+		}
+	}
+
+	mutex_lock(&bq->lock);
+	if (cur_pd_uv_ok)
+		bq->pd_voltage_uv = cur_pd_uv;
+	online = bq->state.online && !bq->state.hiz;
+	prev_hv = bq->hv_allowed;
+	prev_halt = bq->chg_halted;
+	prev_zone = bq->jeita_zone_name;
+
+	/* USB connector thermistor overheat hysteresis */
+	if ((usb_l_ok && usb_l_temp >= BQ25890_USB_OVERHEAT_TRIP_MC) ||
+	    (usb_r_ok && usb_r_temp >= BQ25890_USB_OVERHEAT_TRIP_MC))
+		bq->usb_overheat = true;
+	else if (bq->usb_overheat &&
+		 (!usb_l_ok || usb_l_temp <= BQ25890_USB_OVERHEAT_CLEAR_MC) &&
+		 (!usb_r_ok || usb_r_temp <= BQ25890_USB_OVERHEAT_CLEAR_MC))
+		bq->usb_overheat = false;
+
+	/* Battery hot-halt hysteresis (53C trip / 50C clear) */
+	if (bat_ok) {
+		if (bat_temp >= BQ25890_HOT_HALT_TRIP_MC)
+			bq->hot_halted = true;
+		else if (bq->hot_halted && bat_temp <= BQ25890_HOT_HALT_CLEAR_MC)
+			bq->hot_halted = false;
+	}
+
+	jeita_ichg_ua = bq->user_ichg_ua;
+	jeita_vreg_uv = bq->user_vreg_uv;
+
+	if (!bat_ok) {
+		jeita_ichg_ua = BQ25890_TEMP_UNKNOWN_ICHG_UA;
+		jeita_vreg_uv = 4432000;
+		hv_ok = false;
+		halt = bq->usb_overheat;
+		zone = bq->usb_overheat ? "USB_OVERHEAT" : "TEMP_UNKNOWN_SAFE";
+	} else if (bq->usb_overheat) {
+		jeita_ichg_ua = 0;
+		hv_ok = false;
+		halt = true;
+		zone = "USB_OVERHEAT";
+	} else if (bat_temp < 0) {
+		jeita_ichg_ua = 0;
+		hv_ok = false;
+		halt = true;
+		zone = "COLD_HALT";
+	} else if (bat_temp < 5000) {
+		jeita_ichg_ua = 640000;
+		jeita_vreg_uv = 4432000;
+		hv_ok = false;
+		zone = "LITTLE_COLD";
+	} else if (bat_temp < 12000) {
+		jeita_ichg_ua = 1344000;
+		jeita_vreg_uv = 4432000;
+		hv_ok = false;
+		zone = "COOL";
+	} else if (bat_temp < 42000) {
+		jeita_ichg_ua = 3008000;
+		jeita_vreg_uv = 4432000;
+		hv_ok = true;
+		zone = "NORMAL_FAST";
+	} else if (bat_temp < 45000) {
+		jeita_ichg_ua = 2048000;
+		jeita_vreg_uv = 4432000;
+		hv_ok = false;
+		zone = "WARM_THROTTLE";
+	} else if (bat_temp < BQ25890_HOT_HALT_TRIP_MC && !bq->hot_halted) {
+		jeita_ichg_ua = 1600000;
+		jeita_vreg_uv = 4128000;
+		hv_ok = false;
+		zone = "JEITA_WARM";
+	} else {
+		jeita_ichg_ua = 0;
+		hv_ok = false;
+		halt = true;
+		zone = "HOT_HALT";
+	}
+
+	target_ichg_ua = min3(bq->user_ichg_ua, jeita_ichg_ua,
+			      bq25890_cooling_ichg_tbl[bq->cooling_state]);
+	target_vreg_uv = min(bq->user_vreg_uv, jeita_vreg_uv);
+
+	if (online && hv_ok && !halt && bq->cooling_state == 0 && bat_ok && vbat_uv > 0) {
+		if (prev_hv)
+			new_hv = (vbat_uv < BQ25890_HV_DROP_VBAT_UV);
+		else
+			new_hv = (vbat_uv <= BQ25890_HV_ALLOW_VBAT_UV &&
+				  bat_temp < BQ25890_HV_ALLOW_TEMP_MC);
+	} else {
+		new_hv = false;
+	}
+
+	ichg_idx = bq25890_find_idx(target_ichg_ua, TBL_ICHG);
+	vreg_idx = bq25890_find_idx(target_vreg_uv, TBL_VREG);
+
+	bq25890_field_write(bq, F_CHG_CFG, halt ? 0 : 1);
+	bq25890_field_write(bq, F_ICHG, ichg_idx);
+	bq25890_field_write(bq, F_VREG, vreg_idx);
+	bq25890_field_write(bq, F_HVDCP_EN, new_hv ? 1 : 0);
+	bq25890_field_write(bq, F_MAXC_EN, new_hv ? 1 : 0);
+
+	bq->hv_allowed = new_hv;
+	bq->chg_halted = halt;
+	bq->jeita_zone_name = zone;
+	pd_online = bq->pd_online;
+	pd_voltage_uv = bq->pd_voltage_uv;
+
+	if (!bq->jeita_initialized || prev_hv != new_hv || prev_halt != halt ||
+	    !prev_zone || strcmp(prev_zone, zone) != 0) {
+		bq->jeita_initialized = true;
+		state_changed = true;
+	}
+	if (prev_hv != new_hv || bq->pd_retry_needed ||
+	    (pd_online && !new_hv && pd_voltage_uv > 5500000))
+		need_pd_update = true;
+	if (!pd_online && !new_hv && online &&
+	    (prev_hv || time_after(jiffies, bq->last_dpdm_jiffies + 30 * HZ)))
+		need_dpdm_drop = true;
+	mutex_unlock(&bq->lock);
+
+	if (state_changed) {
+		dev_info(bq->dev,
+			 "JEITA zone=%s Tbat=%d mC Vbat=%d mV ichg=%u mA vreg=%u mV hv=%d cstate=%u halt=%d\n",
+			 zone, bat_temp, vbat_uv / 1000,
+			 bq25890_find_val(ichg_idx, TBL_ICHG) / 1000,
+			 bq25890_find_val(vreg_idx, TBL_VREG) / 1000,
+			 new_hv, bq->cooling_state, halt);
+	}
+
+	if (need_pd_update && bq->supplier_psy) {
+		int pd_ret;
+
+		pval.intval = new_hv ? 9000000 : 5000000;
+		pd_ret = power_supply_set_property(bq->supplier_psy,
+						   POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
+		mutex_lock(&bq->lock);
+		bq->pd_retry_needed = (pd_ret == -EAGAIN);
+		mutex_unlock(&bq->lock);
+	}
+
+	if (need_dpdm_drop) {
+		vbus_uv = bq25890_get_vbus_voltage(bq);
+		if (vbus_uv >= 7000000) {
+			bq25890_field_write(bq, F_FORCE_DPM, 1);
+			mutex_lock(&bq->lock);
+			bq->last_dpdm_jiffies = jiffies;
+			mutex_unlock(&bq->lock);
+			dev_info(bq->dev, "Forced D+/D- renegotiation to drop %d mV VBUS to 5V\n",
+				 vbus_uv / 1000);
+		}
+	}
+
+	if (state_changed)
+		power_supply_changed(bq->charger);
+
+	if (online)
+		mod_delayed_work(system_power_efficient_wq, &bq->jeita_work,
+				 BQ25890_JEITA_POLL_INTERVAL);
+}
+
+static int bq25890_cooling_get_max_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	*state = BQ25890_MAX_COOLING_STATE;
+	return 0;
+}
+
+static int bq25890_cooling_get_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	struct bq25890_device *bq = cdev->devdata;
+
+	mutex_lock(&bq->lock);
+	*state = bq->cooling_state;
+	mutex_unlock(&bq->lock);
+	return 0;
+}
+
+static int bq25890_cooling_set_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long state)
+{
+	struct bq25890_device *bq = cdev->devdata;
+
+	if (state > BQ25890_MAX_COOLING_STATE)
+		return -EINVAL;
+
+	mutex_lock(&bq->lock);
+	if (bq->cooling_state != state) {
+		bq->cooling_state = state;
+		mutex_unlock(&bq->lock);
+		if (bq->has_monitored_battery)
+			mod_delayed_work(system_power_efficient_wq, &bq->jeita_work, 0);
+		return 0;
+	}
+	mutex_unlock(&bq->lock);
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops bq25890_cooling_ops = {
+	.get_max_state = bq25890_cooling_get_max_state,
+	.get_cur_state = bq25890_cooling_get_cur_state,
+	.set_cur_state = bq25890_cooling_set_cur_state,
+};
+
 static int bq25890_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1475,9 +1960,19 @@ static int bq25890_probe(struct i2c_client *client)
 	bq->client = client;
 	bq->dev = dev;
 	bq->id = -1;
+	bq->has_monitored_battery = device_property_present(dev, "monitored-battery");
+	bq->jeita_zone_name = bq->has_monitored_battery ? "INIT" : "DISABLED";
+	bq->pd_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 
 	mutex_init(&bq->lock);
 	INIT_DELAYED_WORK(&bq->pump_express_work, bq25890_pump_express_work);
+
+	if (device_property_present(dev, "power-supplies")) {
+		bq->supplier_psy = devm_power_supply_get_by_reference(dev, "power-supplies");
+		if (IS_ERR(bq->supplier_psy))
+			return dev_err_probe(dev, PTR_ERR(bq->supplier_psy),
+					     "getting supplier power supply\n");
+	}
 
 	bq->rmap = devm_regmap_init_i2c(client, &bq25890_regmap_config);
 	if (IS_ERR(bq->rmap))
@@ -1500,6 +1995,9 @@ static int bq25890_probe(struct i2c_client *client)
 	ret = bq25890_fw_probe(bq);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "reading device properties\n");
+
+	bq->user_ichg_ua = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+	bq->user_vreg_uv = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
 
 	ret = bq25890_hw_init(bq);
 	if (ret < 0) {
@@ -1526,6 +2024,10 @@ static int bq25890_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+	ret = devm_delayed_work_autocancel(dev, &bq->jeita_work, bq25890_jeita_work);
+	if (ret)
+		return ret;
+
 	ret = bq25890_register_regulator(bq);
 	if (ret)
 		return ret;
@@ -1533,6 +2035,18 @@ static int bq25890_probe(struct i2c_client *client)
 	ret = bq25890_power_supply_init(bq);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "registering power supply\n");
+
+	if (IS_ENABLED(CONFIG_THERMAL) && bq->has_monitored_battery) {
+		bq->cdev = devm_thermal_of_cooling_device_register(dev, 0,
+								   "bq25890-charger",
+								   bq,
+								   &bq25890_cooling_ops);
+		if (IS_ERR(bq->cdev)) {
+			dev_warn(dev, "failed to register thermal cooling device: %pe\n",
+				 bq->cdev);
+			bq->cdev = NULL;
+		}
+	}
 
 	ret = devm_request_threaded_irq(dev, client->irq, NULL,
 					bq25890_irq_handler_thread,
@@ -1545,6 +2059,12 @@ static int bq25890_probe(struct i2c_client *client)
 		INIT_WORK(&bq->usb_work, bq25890_usb_work);
 		bq->usb_nb.notifier_call = bq25890_usb_notifier;
 		usb_register_notifier(bq->usb_phy, &bq->usb_nb);
+	}
+
+	if (bq->has_monitored_battery && bq->state.online && !bq->state.hiz) {
+		bq25890_update_pd_supplier(bq);
+		mod_delayed_work(system_power_efficient_wq, &bq->jeita_work,
+				 msecs_to_jiffies(2000));
 	}
 
 	return 0;
@@ -1592,6 +2112,8 @@ static int bq25890_suspend(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
 
+	cancel_delayed_work_sync(&bq->jeita_work);
+
 	/*
 	 * If charger is removed, while in suspend, make sure ADC is disabled
 	 * since it consumes slightly more power.
@@ -1616,6 +2138,9 @@ static int bq25890_resume(struct device *dev)
 		if (ret < 0)
 			goto unlock;
 	}
+
+	if (bq->has_monitored_battery && bq->state.online && !bq->state.hiz)
+		mod_delayed_work(system_power_efficient_wq, &bq->jeita_work, 0);
 
 	/* signal userspace, maybe state changed while suspended */
 	power_supply_changed(bq->charger);

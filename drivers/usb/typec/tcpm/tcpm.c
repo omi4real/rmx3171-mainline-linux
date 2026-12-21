@@ -8805,6 +8805,60 @@ static int tcpm_psy_set_online(struct tcpm_port *port,
 	return ret;
 }
 
+static int tcpm_psy_set_voltage_max(struct tcpm_port *port,
+				    const union power_supply_propval *val)
+{
+	unsigned int max_mv, best_mv = 0;
+	int i, j, best = -1;
+
+	if (!port->typec_port || port->pd_count <= 1)
+		return -EOPNOTSUPP;
+	if (val->intval <= 0)
+		return -EINVAL;
+
+	max_mv = val->intval / 1000;
+
+	for (i = 0; i < port->pd_count; i++) {
+		struct pd_data *data = port->pd_list[i];
+		unsigned int profile_max_mv = 0;
+
+		if (!data || !data->sink_desc.pdo[0])
+			continue;
+
+		for (j = 0; j < PDO_MAX_OBJECTS && data->sink_desc.pdo[j]; j++) {
+			u32 pdo = data->sink_desc.pdo[j];
+			unsigned int v = 0;
+
+			switch (pdo_type(pdo)) {
+			case PDO_TYPE_FIXED:
+				v = pdo_fixed_voltage(pdo);
+				break;
+			case PDO_TYPE_VAR:
+			case PDO_TYPE_BATT:
+				v = pdo_max_voltage(pdo);
+				break;
+			case PDO_TYPE_APDO:
+				v = pdo_pps_apdo_max_voltage(pdo);
+				break;
+			default:
+				break;
+			}
+			profile_max_mv = max(profile_max_mv, v);
+		}
+
+		if (profile_max_mv > 0 && profile_max_mv <= max_mv &&
+		    profile_max_mv > best_mv) {
+			best = i;
+			best_mv = profile_max_mv;
+		}
+	}
+
+	if (best < 0)
+		return -EINVAL;
+
+	return tcpm_pd_set(port->typec_port, port->pds[best]);
+}
+
 static int tcpm_psy_set_prop(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     const union power_supply_propval *val)
@@ -8822,6 +8876,9 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = tcpm_psy_set_online(port, val);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		ret = tcpm_psy_set_voltage_max(port, val);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = tcpm_aug_set_out_volt(port, val->intval / 1000);
@@ -8842,6 +8899,7 @@ static int tcpm_psy_prop_writeable(struct power_supply *psy,
 {
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return 1;

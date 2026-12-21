@@ -26,7 +26,7 @@
 		alert-celsius = <0 45>;
 		charge-full-design-microamp-hours = <6000000>;
 		charge-term-current-microamp = <300000>;
-		constant-charge-current-max-microamp = <2200000>;
+		constant-charge-current-max-microamp = <3008000>;
 		constant-charge-voltage-max-microvolt = <4435000>;
 		/* Median 105.0 mOhm cell resistance from stock battery2_profile_t1 */
 		factory-internal-resistance-micro-ohms = <105000>;
@@ -280,8 +280,15 @@
 			thermal-sensors = <&battery_thermistor>;
 
 			trips {
+				/* Throttle charger first so normal charging warmth does not starve CPU/GPU */
+				battery_chg_throttle: trip-chg-throttle {
+					temperature = <42000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				battery_alert: trip-alert {
-					temperature = <44000>;
+					temperature = <46000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -295,8 +302,14 @@
 
 			cooling-maps {
 				map0 {
+					trip = <&battery_chg_throttle>;
+					cooling-device = <&bq25890 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
 					trip = <&battery_alert>;
-					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					cooling-device = <&bq25890 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
@@ -322,11 +335,65 @@
 				};
 			};
 		};
+
+		usb-l-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermistor_usb_l>;
+
+			trips {
+				usb_l_alert: usb-l-alert {
+					temperature = <57000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				usb-l-crit {
+					temperature = <70000>;
+					hysteresis = <3000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&usb_l_alert>;
+					cooling-device = <&bq25890 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		usb-r-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermistor_usb_r>;
+
+			trips {
+				usb_r_alert: usb-r-alert {
+					temperature = <57000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				usb-r-crit {
+					temperature = <70000>;
+					hysteresis = <3000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&usb_r_alert>;
+					cooling-device = <&bq25890 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 
 	/*
-	 * TODO: Verify exact NTC divider resistor values on RMX3171 and add
-	 * USB port thermistors on auxadc channels 3 and 4 (usbtemp-ch3/ch4).
+	 * Board/USB NTCs on AP AUXADC (1.8V / 390k pullup, NCP03WF104);
+	 * ch3/ch4 verified against stock usbtemp_volt_l/r and live readings.
 	 */
 	thermistor_ap: thermistor-ap {
 		compatible = "murata,ncp03wf104";
@@ -353,6 +420,24 @@
 		pullup-ohm = <390000>;
 		pulldown-ohm = <0>;
 		io-channels = <&auxadc 1>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	thermistor_usb_l: thermistor-usb-l {
+		compatible = "murata,ncp03wf104";
+		pullup-uv = <1800000>;
+		pullup-ohm = <390000>;
+		pulldown-ohm = <0>;
+		io-channels = <&auxadc 3>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	thermistor_usb_r: thermistor-usb-r {
+		compatible = "murata,ncp03wf104";
+		pullup-uv = <1800000>;
+		pullup-ohm = <390000>;
+		pulldown-ohm = <0>;
+		io-channels = <&auxadc 4>;
 		#thermal-sensor-cells = <0>;
 	};
 };
@@ -576,28 +661,41 @@
 	pinctrl-names = "default";
 	status = "okay";
 
-	typec@4e {
+	/*
+	 * Pure sink/device PD controller for 5V/3A and 9V/2A negotiation.
+	 * Keep &usb in peripheral mode without usb-role-switch and omit
+	 * vbus-supply until OTG 5V boost ownership (bq25890 vs rt9471) is
+	 * verified, guaranteeing cold-boot usb0 SSH recovery stays unaffected.
+	 */
+	rt1711h: typec@4e {
 		compatible = "richtek,rt1711h";
 		reg = <0x4e>;
 		interrupt-parent = <&pio>;
 		interrupts = <41 IRQ_TYPE_LEVEL_LOW>;
 		pinctrl-0 = <&typec_pins>;
 		pinctrl-names = "default";
-		vbus-supply = <&rt9471_otg_vbus>;
 		wakeup-source;
-		/* TODO: Re-enable rt1711h + usb-role-switch port graph for OTG */
-		status = "disabled";
+		status = "okay";
 
 		connector {
 			compatible = "usb-c-connector";
 			label = "USB-C";
-			data-role = "dual";
-			power-role = "dual";
-			try-power-role = "sink";
-			source-pdos = <PDO_FIXED(5000, 500, PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP | PDO_FIXED_USB_COMM)>;
-			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP | PDO_FIXED_USB_COMM)
-				     PDO_FIXED(9000, 2000, 0)>;
-			op-sink-microwatt = <10000000>;
+			data-role = "device";
+			power-role = "sink";
+
+			capabilities {
+				/* Safe 5V boot default until bq25890 software JEITA enables 9V */
+				caps-0 {
+					sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
+					op-sink-microwatt = <10000000>;
+				};
+
+				caps-1 {
+					sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)
+						     PDO_FIXED(9000, 2000, 0)>;
+					op-sink-microwatt = <10000000>;
+				};
+			};
 		};
 	};
 };
@@ -612,18 +710,21 @@
 	bq25890: charger@6a {
 		compatible = "ti,bq25890";
 		reg = <0x6a>;
+		#cooling-cells = <2>;
 		interrupt-parent = <&pio>;
 		interrupts = <20 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-0 = <&primary_charger_pins>;
 		pinctrl-names = "default";
 		monitored-battery = <&battery>;
+		power-supplies = <&rt1711h>;
 		ti,battery-regulation-voltage = <4435000>;
-		ti,charge-current = <2200000>;
+		ti,charge-current = <3008000>;
 		ti,termination-current = <250000>;
 		ti,precharge-current = <256000>;
 		ti,minimum-sys-voltage = <3500000>;
 		ti,boost-voltage = <5000000>;
 		ti,boost-max-current = <1200000>;
+		ti,thermal-regulation-threshold = <100>;
 	};
 
 	/* Secondary / parallel charger: Richtek RT9471 */
@@ -652,10 +753,7 @@
 		};
 	};
 
-	/*
-	 * TODO: Speaker Smart PA SIA8101 (si,sia81xx-i2c) at 0x58 with OWI/reset GPIO160;
-	 * no upstream mainline driver available yet.
-	 */
+	/* Speaker PA SIA8101 runs via GPIO160 OWI Mode 1 (i2c-7@0x58 NACKs on 206AC). */
 };
 
 &keyboard {

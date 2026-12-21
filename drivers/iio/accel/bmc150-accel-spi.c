@@ -5,7 +5,6 @@
  */
 
 #include <linux/device.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/spi/spi.h>
@@ -66,24 +65,9 @@ static const struct spi_device_id bmc150_accel_id[] = {
 };
 MODULE_DEVICE_TABLE(spi, bmc150_accel_id);
 
-static const struct of_device_id bmc150_accel_of_match[] = {
-	{ .compatible = "bosch,bma222" },
-	{ .compatible = "bosch,bma222e" },
-	{ .compatible = "bosch,bma250e" },
-	{ .compatible = "bosch,bma253" },
-	{ .compatible = "bosch,bma255" },
-	{ .compatible = "bosch,bma280" },
-	{ .compatible = "bosch,bmc150_accel" },
-	{ .compatible = "bosch,bmc156_accel" },
-	{ .compatible = "bosch,bmi055_accel" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, bmc150_accel_of_match);
-
 static struct spi_driver bmc150_accel_driver = {
 	.driver = {
 		.name	= "bmc150_accel_spi",
-		.of_match_table = bmc150_accel_of_match,
 		.acpi_match_table = bmc150_accel_acpi_match,
 		.pm	= &bmc150_accel_pm_ops,
 	},
