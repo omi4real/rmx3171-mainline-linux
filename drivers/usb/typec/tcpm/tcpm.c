@@ -5229,6 +5229,33 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	tcpm_partner_source_caps_reset(port);
 	usb_power_delivery_unregister(port->partner_pd);
 	port->partner_pd = NULL;
+
+	if (port->registered && port->pd_count > 1 && port->pds && port->pds[0] &&
+	    port->pd_list && port->pd_list[0] && port->selected_pd != port->pds[0]) {
+		struct pd_data *def = port->pd_list[0];
+		int i;
+
+		if (def->sink_desc.pdo[0]) {
+			for (i = 0; i < PDO_MAX_OBJECTS && def->sink_desc.pdo[i]; i++)
+				port->snk_pdo[i] = def->sink_desc.pdo[i];
+			port->nr_snk_pdo = i;
+			port->operating_snk_mw = def->operating_snk_mw;
+		}
+		if (def->source_desc.pdo[0]) {
+			for (i = 0; i < PDO_MAX_OBJECTS && def->source_desc.pdo[i]; i++)
+				port->src_pdo[i] = def->source_desc.pdo[i];
+			port->nr_src_pdo = i;
+		}
+		port->port_source_caps = def->source_cap;
+		port->port_sink_caps = def->sink_cap;
+		if (port->typec_port) {
+			typec_port_set_usb_power_delivery(port->typec_port, NULL);
+			port->selected_pd = port->pds[0];
+			typec_port_set_usb_power_delivery(port->typec_port, port->selected_pd);
+		} else {
+			port->selected_pd = port->pds[0];
+		}
+	}
 }
 
 static void tcpm_detach(struct tcpm_port *port)
@@ -8021,22 +8048,23 @@ static struct usb_power_delivery **tcpm_pd_get(struct typec_port *p)
 	return port->pds;
 }
 
-static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
+static int __tcpm_pd_set_locked(struct tcpm_port *port,
+				 struct usb_power_delivery *pd,
+				 bool *changed)
 {
-	struct tcpm_port *port = typec_get_drvdata(p);
+	struct typec_port *p = port->typec_port;
 	struct pd_data *data;
 	int i, ret = 0;
 
-	mutex_lock(&port->lock);
+	if (changed)
+		*changed = false;
 
 	if (port->selected_pd == pd)
-		goto unlock;
+		return 0;
 
 	data = tcpm_find_pd_data(port, pd);
-	if (IS_ERR(data)) {
-		ret = PTR_ERR(data);
-		goto unlock;
-	}
+	if (IS_ERR(data))
+		return PTR_ERR(data);
 
 	if (data->sink_desc.pdo[0]) {
 		for (i = 0; i < PDO_MAX_OBJECTS && data->sink_desc.pdo[i]; i++)
@@ -8067,7 +8095,7 @@ static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
 		ret = tcpm_ams_start(port, POWER_NEGOTIATION);
 		if (ret == -EAGAIN) {
 			port->upcoming_state = INVALID_STATE;
-			goto unlock;
+			return ret;
 		}
 		break;
 	case SNK_NEGOTIATE_CAPABILITIES:
@@ -8097,7 +8125,7 @@ static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
 		ret = tcpm_ams_start(port, POWER_NEGOTIATION);
 		if (ret == -EAGAIN) {
 			port->upcoming_state = INVALID_STATE;
-			goto unlock;
+			return ret;
 		}
 		break;
 	default:
@@ -8109,7 +8137,19 @@ static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
 	typec_port_set_usb_power_delivery(p, NULL);
 	port->selected_pd = pd;
 	typec_port_set_usb_power_delivery(p, port->selected_pd);
-unlock:
+	if (changed)
+		*changed = true;
+
+	return ret;
+}
+
+static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
+{
+	struct tcpm_port *port = typec_get_drvdata(p);
+	int ret;
+
+	mutex_lock(&port->lock);
+	ret = __tcpm_pd_set_locked(port, pd, NULL);
 	mutex_unlock(&port->lock);
 	return ret;
 }
@@ -8806,17 +8846,26 @@ static int tcpm_psy_set_online(struct tcpm_port *port,
 }
 
 static int tcpm_psy_set_voltage_max(struct tcpm_port *port,
-				    const union power_supply_propval *val)
+				    const union power_supply_propval *val,
+				    bool *changed)
 {
 	unsigned int max_mv, best_mv = 0;
-	int i, j, best = -1;
+	int i, j, best = -1, ret;
 
-	if (!port->typec_port || port->pd_count <= 1)
-		return -EOPNOTSUPP;
+	if (changed)
+		*changed = false;
+
 	if (val->intval <= 0)
 		return -EINVAL;
 
 	max_mv = val->intval / 1000;
+
+	mutex_lock(&port->lock);
+	if (!port->registered || !port->typec_port || port->pd_count <= 1 ||
+	    !port->pd_list || !port->pds) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
 
 	for (i = 0; i < port->pd_count; i++) {
 		struct pd_data *data = port->pd_list[i];
@@ -8853,10 +8902,15 @@ static int tcpm_psy_set_voltage_max(struct tcpm_port *port,
 		}
 	}
 
-	if (best < 0)
-		return -EINVAL;
+	if (best < 0 || !port->pds[best]) {
+		ret = -EINVAL;
+		goto unlock;
+	}
 
-	return tcpm_pd_set(port->typec_port, port->pds[best]);
+	ret = __tcpm_pd_set_locked(port, port->pds[best], changed);
+unlock:
+	mutex_unlock(&port->lock);
+	return ret;
 }
 
 static int tcpm_psy_set_prop(struct power_supply *psy,
@@ -8864,6 +8918,7 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 			     const union power_supply_propval *val)
 {
 	struct tcpm_port *port = power_supply_get_drvdata(psy);
+	bool notify = true;
 	int ret;
 
 	/*
@@ -8878,7 +8933,7 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 		ret = tcpm_psy_set_online(port, val);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		ret = tcpm_psy_set_voltage_max(port, val);
+		ret = tcpm_psy_set_voltage_max(port, val, &notify);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = tcpm_aug_set_out_volt(port, val->intval / 1000);
@@ -8890,7 +8945,8 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 		ret = -EINVAL;
 		break;
 	}
-	power_supply_changed(port->psy);
+	if (notify && !ret)
+		power_supply_changed(port->psy);
 	return ret;
 }
 
@@ -9135,7 +9191,9 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
 	tcpm_reset_port(port);
 
+	mutex_lock(&port->lock);
 	tcpm_port_unregister_pd(port);
+	mutex_unlock(&port->lock);
 
 	for (i = 0; i < ARRAY_SIZE(port->port_altmode); i++)
 		typec_unregister_altmode(port->port_altmode[i]);
