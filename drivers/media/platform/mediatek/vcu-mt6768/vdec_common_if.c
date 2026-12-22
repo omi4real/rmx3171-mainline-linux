@@ -233,30 +233,11 @@ static int vdec_decode(unsigned long h_vdec, struct mtk_vcodec_mem *bs,
 				num_fds++;
 			}
 		}
-		if (fb->dma_general_buf && num_fds < VCU_MAX_PENDING_FDS) {
-			fb->general_buf_fd = -1;
-			inst->vsi->general_buf_fd = -1;
-			inst->vsi->general_buf_size = fb->dma_general_buf->size;
-			inst->vsi->general_buf_dma = fb->dma_general_addr;
-			fds[num_fds].dmabuf = fb->dma_general_buf;
-			fds[num_fds].dma_addr = fb->dma_general_addr;
-			fds[num_fds].size = fb->dma_general_buf->size;
-			fds[num_fds].target_fd_slot = NULL;
-			fds[num_fds].target_fd_s32 = &inst->vsi->general_buf_fd;
-			fds[num_fds].save_buf_fd = NULL;
-			fds[num_fds].save_buf_fd_s32 = &fb->general_buf_fd;
-			num_fds++;
-		} else {
-			fb->general_buf_fd = -1;
-			inst->vsi->general_buf_fd = -1;
-			inst->vsi->general_buf_size = 0;
-		}
+		fb->general_buf_fd = -1;
 	} else if (!inst->ctx->input_driven) {
 		inst->vsi->dec.index = 0xFF;
 	}
 
-	inst->vsi->dec.queued_frame_buf_count =
-		inst->ctx->dec_params.queued_frame_buf_count;
 	inst->vsi->dec.timestamp = inst->ctx->dec_params.timestamp;
 
 	data[0] = (unsigned int)bs->size;
@@ -334,7 +315,6 @@ static void vdec_get_fb(struct vdec_inst *inst, struct ring_fb_list *list,
 		return;
 	}
 
-	fb->timestamp = list->fb_list[list->read_idx].timestamp;
 	fb->status |= disp_list ? FB_ST_DISPLAY : FB_ST_FREE;
 	*out_fb = fb;
 

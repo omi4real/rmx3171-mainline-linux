@@ -161,7 +161,7 @@ static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_ctx *ctx,
 		if (got_early_eos &&
 		    dstbuf->vb.vb2_buf.timestamp == ctx->input_max_ts)
 			dstbuf->vb.flags |= V4L2_BUF_FLAG_LAST;
-		if (ctx->input_driven)
+		if (ctx->input_driven && disp_frame_buffer->timestamp)
 			dstbuf->vb.vb2_buf.timestamp =
 				disp_frame_buffer->timestamp;
 

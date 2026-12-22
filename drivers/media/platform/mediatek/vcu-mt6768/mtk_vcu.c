@@ -10,6 +10,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/build_bug.h>
 #include <linux/cdev.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
@@ -33,6 +34,7 @@
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 #include <linux/wait.h>
 
 #include "mtk_vcu.h"
@@ -42,7 +44,7 @@ MODULE_IMPORT_NS("DMA_BUF");
 
 #define VCU_DEVNAME			"vcu"
 #define VCU_FW_VER_LEN			16
-#define VCU_SHMEM_SIZE			0x80000UL
+#define VCU_SHMEM_SIZE			0x200000UL
 #define IPI_TIMEOUT_MS			5000U
 #define VCU_MAX_MVA_BUFS		128
 #define VCU_MAX_CLOSE_FDS		128
@@ -85,7 +87,6 @@ struct mtk_vcu {
 	u64 vdec_reg_len;
 
 	void *shmem_va;
-	phys_addr_t shmem_pa;
 	uintptr_t shmem_user_vma;
 	size_t shmem_len;
 
@@ -264,6 +265,11 @@ static int vcu_init_ipi_handler(void *data, unsigned int len, void *priv)
 		vcu->run.signaled = 0;
 		dev_info(vcu->dev, "[VCU] vpud stopped cleanly\n");
 		return 0;
+	}
+
+	if (!vcu->vcud_task) {
+		vcu->vcud_task = current;
+		vcu->vcud_files = current->files;
 	}
 
 	vcu->run.signaled = run->signaled;
@@ -586,16 +592,16 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
 	}
 
 	if (pa_start >= MAP_SHMEM_ALLOC_BASE && pa_end <= MAP_SHMEM_ALLOC_END) {
-		return remap_pfn_range(vma, vma->vm_start,
-				       vcu->shmem_pa >> PAGE_SHIFT,
-				       length, vma->vm_page_prot);
+		return remap_vmalloc_range(vma, vcu->shmem_va,
+					   (pa_start - MAP_SHMEM_ALLOC_BASE) >>
+					   PAGE_SHIFT);
 	}
 
 	if (pa_start >= MAP_SHMEM_COMMIT_BASE && pa_end <= MAP_SHMEM_COMMIT_END) {
 		vcu->shmem_user_vma = vma->vm_start;
-		return remap_pfn_range(vma, vma->vm_start,
-				       vcu->shmem_pa >> PAGE_SHIFT,
-				       length, vma->vm_page_prot);
+		return remap_vmalloc_range(vma, vcu->shmem_va,
+					   (pa_start - MAP_SHMEM_COMMIT_BASE) >>
+					   PAGE_SHIFT);
 	}
 
 	if (pa_start >= MAP_SHMEM_MM_BASE && pa_start < MAP_SHMEM_PA_BASE) {
@@ -708,15 +714,76 @@ static long mtk_vcu_unlocked_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+static_assert(sizeof(struct share_obj) == 72);
+
 #if IS_ENABLED(CONFIG_COMPAT)
+static_assert(sizeof(struct compat_mem_obj) == 24);
+
 static long mtk_vcu_compat_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
-	/* All structs (share_obj, mem_obj, map_obj) are identically laid out on
-	 * ARM32 EABI and AArch64 LP64. Translate only the user pointer.
-	 */
-	return mtk_vcu_unlocked_ioctl(file, cmd,
-				      (unsigned long)compat_ptr(arg));
+	struct mtk_vcu *vcu = file->private_data;
+	void __user *uarg = compat_ptr(arg);
+
+	if (!vcu)
+		return -ENODEV;
+
+	switch (cmd) {
+	case COMPAT_VCU_MVA_ALLOCATION: {
+		struct compat_mem_obj m32;
+		struct mem_obj m;
+		int ret;
+
+		if (copy_from_user(&m32, uarg, sizeof(m32)))
+			return -EFAULT;
+		m.iova = m32.iova;
+		m.len = m32.len;
+		m.pa = m32.pa;
+		m.va = m32.va;
+		ret = vcu_mva_alloc(vcu, &m);
+		if (ret) {
+			m32.va = (compat_u64)-1;
+			m32.pa = (compat_u64)-1;
+			m32.iova = (compat_ulong_t)-1;
+			if (copy_to_user(uarg, &m32, sizeof(m32)))
+				return -EFAULT;
+			return ret;
+		}
+		m32.iova = (compat_ulong_t)m.iova;
+		m32.len = m.len;
+		m32.pa = (compat_u64)m.pa;
+		m32.va = (compat_u64)m.va;
+		return copy_to_user(uarg, &m32, sizeof(m32)) ? -EFAULT : 0;
+	}
+	case COMPAT_VCU_MVA_FREE: {
+		struct compat_mem_obj m32;
+		struct mem_obj m;
+		int ret;
+
+		if (copy_from_user(&m32, uarg, sizeof(m32)))
+			return -EFAULT;
+		m.iova = m32.iova;
+		m.len = m32.len;
+		m.pa = m32.pa;
+		m.va = m32.va;
+		ret = vcu_mva_free(vcu, &m);
+		if (ret)
+			return ret;
+		m32.va = 0;
+		m32.pa = 0;
+		m32.iova = 0;
+		return copy_to_user(uarg, &m32, sizeof(m32)) ? -EFAULT : 0;
+	}
+	case COMPAT_VCU_CACHE_FLUSH_ALL:
+	case COMPAT_VCU_CACHE_FLUSH_BUFF:
+	case COMPAT_VCU_CACHE_INVALIDATE_BUFF:
+		return 0;
+	case COMPAT_VCU_PA_ALLOCATION:
+	case COMPAT_VCU_PA_FREE:
+		return -EOPNOTSUPP;
+	default:
+		return mtk_vcu_unlocked_ioctl(file, cmd, (unsigned long)uarg);
+	}
 }
 #endif
 
@@ -974,10 +1041,9 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	vcu->shmem_len = VCU_SHMEM_SIZE;
-	vcu->shmem_va = alloc_pages_exact(VCU_SHMEM_SIZE, GFP_KERNEL | __GFP_ZERO);
+	vcu->shmem_va = vmalloc_user(VCU_SHMEM_SIZE);
 	if (!vcu->shmem_va)
 		return -ENOMEM;
-	vcu->shmem_pa = virt_to_phys(vcu->shmem_va);
 
 	platform_set_drvdata(pdev, vcu);
 	g_vcu = vcu;
@@ -1028,7 +1094,7 @@ err_cdev_del:
 err_unreg_chrdev:
 	unregister_chrdev_region(vcu->vcu_devno, 1);
 err_free_shmem:
-	free_pages_exact(vcu->shmem_va, vcu->shmem_len);
+	vfree(vcu->shmem_va);
 	g_vcu = NULL;
 	return ret;
 }
@@ -1052,7 +1118,7 @@ static void mtk_vcu_remove(struct platform_device *pdev)
 					  vcu->mva_bufs[i].iova);
 	}
 	if (vcu->shmem_va)
-		free_pages_exact(vcu->shmem_va, vcu->shmem_len);
+		vfree(vcu->shmem_va);
 	g_vcu = NULL;
 }
 

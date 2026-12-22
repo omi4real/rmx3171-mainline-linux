@@ -181,23 +181,7 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
 					vsi->dec.fb_fd[i] = (fd >= 0) ? (u64)fd : 0;
 					pfb->fb_base[i].buf_fd = fd;
 				}
-				if (pfb->dma_general_buf) {
-					int gfd;
-
-					vsi->general_buf_dma = pfb->dma_general_addr;
-					gfd = vcu_install_fd_in_vpud(
-						pfb->dma_general_buf,
-						pfb->dma_general_addr,
-						pfb->dma_general_buf->size);
-					pfb->general_buf_fd = gfd;
-					vsi->general_buf_fd = gfd;
-					vsi->general_buf_size =
-						pfb->dma_general_buf->size;
-				} else {
-					pfb->general_buf_fd = -1;
-					vsi->general_buf_fd = -1;
-					vsi->general_buf_size = 0;
-				}
+				pfb->general_buf_fd = -1;
 			} else {
 				vsi->dec.index = 0xFF;
 			}

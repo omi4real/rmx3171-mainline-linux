@@ -82,7 +82,6 @@ struct vdec_dec_info {
 	__u32 wait_key_frame;
 	__u32 error_map;
 	__u64 timestamp;
-	__u32 queued_frame_buf_count;
 };
 
 #endif /* _VCODEC_IPI_MSG_H_ */

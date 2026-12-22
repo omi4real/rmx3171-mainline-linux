@@ -4,6 +4,7 @@
  * Backed entirely by mainline dma_alloc_coherent + dma-buf + mtk-iommu.
  */
 
+#include <linux/build_bug.h>
 #include <linux/compat.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -16,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/stddef.h>
 #include <linux/uaccess.h>
 
 #include "mtk_vcu.h"
@@ -213,7 +215,8 @@ struct compat_ion_sys_cache_sync_param {
 	compat_uptr_t va;
 	compat_size_t size;
 	compat_uint_t sync_type;
-	compat_u64 iova;
+	compat_uint_t iova_lo;
+	compat_uint_t iova_hi;
 };
 
 struct compat_ion_sys_get_phys_param {
@@ -306,6 +309,13 @@ struct compat_ion_mm_data {
 #define COMPAT_ION_IOC_ALLOC	_IOWR(ION_IOC_MAGIC, 0, struct compat_ion_allocation_data)
 #define COMPAT_ION_IOC_FREE	_IOWR(ION_IOC_MAGIC, 1, struct ion_handle_data)
 #define COMPAT_ION_IOC_CUSTOM	_IOWR(ION_IOC_MAGIC, 6, struct compat_ion_custom_data)
+
+static_assert(offsetof(struct compat_ion_sys_data, get_phys_param) == 4);
+static_assert(offsetof(struct compat_ion_sys_data, get_phys_param.handle) == 4);
+static_assert(offsetof(struct compat_ion_sys_data, get_phys_param.phy_addr) == 8);
+static_assert(offsetof(struct compat_ion_sys_data, get_phys_param.len) == 12);
+static_assert(offsetof(struct compat_ion_mm_data, config_buffer_param) == 8);
+static_assert(offsetof(struct compat_ion_mm_data, get_phys_param.handle) == 8);
 #endif
 
 struct vcu_ion_reg_entry {

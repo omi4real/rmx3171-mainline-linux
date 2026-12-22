@@ -8,9 +8,10 @@
 #define _VDEC_IPI_MSG_H_
 
 #include <linux/build_bug.h>
+#include <linux/stddef.h>
 #include "vcodec_ipi_msg.h"
 
-#define MTK_MAX_DEC_CODECS_SUPPORT	64
+#define MTK_MAX_DEC_CODECS_SUPPORT	128
 #define DEC_MAX_FB_NUM			32
 #define DEC_MAX_BS_NUM			32
 
@@ -152,7 +153,6 @@ struct vdec_ipi_fb {
 	__u64 y_fb_dma;
 	__u64 c_fb_dma;
 	__s32 poc;
-	__u64 timestamp;
 	__u32 reserved;
 };
 
@@ -190,13 +190,25 @@ struct vdec_vsi {
 	__u8 crc_path[256];
 	__u8 golden_path[256];
 	__u8 input_driven;
-	__s32 general_buf_fd;
-	__u64 general_buf_dma;
-	__u32 general_buf_size;
 };
 
-static_assert(sizeof(struct vdec_ipi_fb) == 48);
-static_assert(sizeof(struct vdec_dec_info) == 200);
-static_assert(sizeof(struct vdec_vcu_ipi_query_cap_ack) <= 72);
+static_assert(sizeof(struct vdec_ipi_fb) == 32);
+static_assert(sizeof(struct vdec_dec_info) == 192);
+static_assert(offsetof(struct vdec_vsi, list_free) == 0x0110);
+static_assert(offsetof(struct vdec_vsi, list_disp) == 0x0520);
+static_assert(offsetof(struct vdec_vsi, dec) == 0x0930);
+static_assert(offsetof(struct vdec_vsi, pic) == 0x09f0);
+static_assert(offsetof(struct vdec_vsi, color_desc) == 0x0a2c);
+static_assert(offsetof(struct vdec_vsi, crop) == 0x0a70);
+static_assert(offsetof(struct vdec_vsi, video_formats) == 0x0a80);
+static_assert(offsetof(struct vdec_vsi, vdec_framesizes) == 0x1080);
+static_assert(offsetof(struct vdec_vsi, aspect_ratio) == 0x2280);
+static_assert(offsetof(struct vdec_vsi, codec_type) == 0x2290);
+static_assert(offsetof(struct vdec_vsi, crc_path) == 0x2294);
+static_assert(offsetof(struct vdec_vsi, golden_path) == 0x2394);
+static_assert(offsetof(struct vdec_vsi, input_driven) == 0x2494);
+static_assert(sizeof(struct vdec_vsi) == 0x2498);
+static_assert(sizeof(struct vdec_vcu_ipi_query_cap_ack) == 40);
+static_assert(sizeof(struct vdec_vcu_ipi_query_cap_ack) <= 64);
 
 #endif /* _VDEC_IPI_MSG_H_ */

@@ -11,7 +11,7 @@
 #include <linux/ioctl.h>
 #include <linux/compat.h>
 
-#define SHARE_BUF_SIZE			72
+#define SHARE_BUF_SIZE			64
 #define LOG_INFO_SIZE			1024
 #define VCODEC_CMDQ_CMD_MAX		2048
 
@@ -79,7 +79,7 @@ struct log_test_nofuse {
 
 #if IS_ENABLED(CONFIG_COMPAT)
 struct compat_mem_obj {
-	__u64 iova;
+	compat_ulong_t iova;
 	__u32 len;
 	compat_u64 pa;
 	compat_u64 va;
