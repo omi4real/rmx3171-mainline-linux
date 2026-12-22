@@ -1597,11 +1597,8 @@
 						#power-domain-cells = <0>;
 
 						clocks = <&vdecsys CLK_VDEC_VDEC>,
-							 <&vdecsys CLK_VDEC_ACTIVE>,
-							 <&vdecsys CLK_VDEC_EN_ENG>,
 							 <&vdecsys CLK_VDEC_LARB1>;
-						clock-names = "vdec-0", "vdec-1",
-							      "vdec-2", "vdec-3";
+						clock-names = "vdec-0", "vdec-1";
 
 						mediatek,infracfg = <&infracfg_ao>;
 						mediatek,smi = <&smi_common>;
@@ -2680,10 +2677,8 @@
 			interrupts = <GIC_SPI 246 IRQ_TYPE_LEVEL_LOW>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_VDEC>;
 			clocks = <&vdecsys CLK_VDEC_VDEC>,
-				 <&vdecsys CLK_VDEC_ACTIVE>,
-				 <&vdecsys CLK_VDEC_EN_ENG>,
 				 <&vdecsys CLK_VDEC_LARB1>;
-			clock-names = "vdec", "active", "en_eng", "larb1";
+			clock-names = "vdec", "larb1";
 			mediatek,vdecsys = <&vdecsys>;
 			mediatek,larb = <&larb1>;
 			mediatek,vcu = <&vcu>;

@@ -211,8 +211,8 @@ static int mtk_vcodec_dec_suspend_notifier(struct notifier_block *nb,
 
 static void mtk_vdec_slice1_hwid_probe(struct mtk_vcodec_dev *dev)
 {
-	unsigned int vdecsys0 = 0;
-	u32 vld0, vld84, misc0, misca4;
+	unsigned int vdecsys0 = 0, vdecsys8 = 0;
+	u32 vld0, vld84, vlde8, misc0, misc04, misc04_rb, misca4, misccc;
 	int ret;
 
 	ret = mtk_vcodec_dec_clock_on(&dev->pm, MTK_VDEC_CORE);
@@ -222,16 +222,25 @@ static void mtk_vdec_slice1_hwid_probe(struct mtk_vcodec_dev *dev)
 		return;
 	}
 
-	if (dev->vdecsys)
+	if (dev->vdecsys) {
 		regmap_read(dev->vdecsys, 0x0, &vdecsys0);
+		regmap_read(dev->vdecsys, 0x8, &vdecsys8);
+	}
 	vld0 = readl(dev->dec_reg_base[VDEC_VLD] + 0x0);
 	vld84 = readl(dev->dec_reg_base[VDEC_VLD] + 0x84);
+	vlde8 = readl(dev->dec_reg_base[VDEC_VLD] + 0xe8);
 	misc0 = readl(dev->dec_reg_base[VDEC_MISC] + 0x0);
+	misc04 = readl(dev->dec_reg_base[VDEC_MISC] + 0x04);
+	writel(0x10, dev->dec_reg_base[VDEC_MISC] + 0x04);
+	misc04_rb = readl(dev->dec_reg_base[VDEC_MISC] + 0x04);
+	writel(misc04, dev->dec_reg_base[VDEC_MISC] + 0x04);
 	misca4 = readl(dev->dec_reg_base[VDEC_MISC] + 0xA4);
+	misccc = readl(dev->dec_reg_base[VDEC_MISC] + 0xCC);
 
 	dev_info(&dev->plat_dev->dev,
-		 "VDEC HW probe OK: vdecsys[0]=0x%08x vld[0]=0x%08x vld[0x84]=0x%08x misc[0]=0x%08x misc[0xa4]=0x%08x\n",
-		 vdecsys0, vld0, vld84, misc0, misca4);
+		 "VDEC HW probe OK: vdecsys[0]=0x%08x vdecsys[8]=0x%08x vld[0]=0x%08x vld[0x84]=0x%08x vld[0xe8]=0x%08x misc[0]=0x%08x misc[0x04]=0x%08x rb=0x%08x misc[0xa4]=0x%08x misc[0xcc]=0x%08x\n",
+		 vdecsys0, vdecsys8, vld0, vld84, vlde8,
+		 misc0, misc04, misc04_rb, misca4, misccc);
 
 	mtk_vcodec_dec_clock_off(&dev->pm, MTK_VDEC_CORE);
 }

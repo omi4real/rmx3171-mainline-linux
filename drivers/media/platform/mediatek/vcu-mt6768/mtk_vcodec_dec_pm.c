@@ -10,15 +10,15 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 
 #include "mtk_vcodec_dec_pm.h"
+#include "mtk_vcodec_drv.h"
 #include "mtk_vcodec_util.h"
 
 static const char *const vdec_clk_names[] = {
 	"vdec",
-	"active",
-	"en_eng",
 	"larb1",
 };
 
@@ -120,6 +120,15 @@ int mtk_vcodec_dec_clock_on(struct mtk_vcodec_pm *pm, int hw_id)
 		pm_runtime_put_sync(pm->dev);
 		return ret;
 	}
+
+	/*
+	 * Ensure VDEC_CG_CON bit 4 (MTK_VDEC_HW_ACTIVE) and bit 8 are clear.
+	 * Setting bit 4 causes stock libvcodec_utility.so:eHalCmdProc to think
+	 * VDEC HW is stuck active and trigger VDEC HW break + SWRST. Clearing
+	 * here also handles hot-loading on DTBs whose VDEC PD lists all 4 clks.
+	 */
+	if (pm->mtkdev && pm->mtkdev->vdecsys)
+		regmap_write(pm->mtkdev->vdecsys, 0x4, BIT(4) | BIT(8));
 
 	atomic_inc(&pm->pwr_refcnt);
 	return 0;

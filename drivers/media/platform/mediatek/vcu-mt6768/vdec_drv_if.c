@@ -178,8 +178,11 @@ void vdec_decode_prepare(void *ctx_prepare, unsigned int hw_id)
 			return;
 		}
 		mtk_vcodec_set_curr_ctx(ctx->dev, ctx, hw_id);
-		if (ctx->dev->dec_irq[hw_id] > 0)
+		if (ctx->dev->dec_irq[hw_id] > 0) {
+			atomic_set(&ctx->dev->unexpected_irq_cnt, 0);
+			WRITE_ONCE(ctx->dev->irq_storm_disabled, false);
 			enable_irq(ctx->dev->dec_irq[hw_id]);
+		}
 	}
 }
 
@@ -197,8 +200,10 @@ void vdec_decode_unprepare(void *ctx_unprepare, unsigned int hw_id)
 	}
 
 	if (hw_id == MTK_VDEC_CORE) {
-		if (ctx->dev->dec_irq[hw_id] > 0)
+		if (ctx->dev->dec_irq[hw_id] > 0 &&
+		    !READ_ONCE(ctx->dev->irq_storm_disabled))
 			disable_irq(ctx->dev->dec_irq[hw_id]);
+		WRITE_ONCE(ctx->dev->irq_storm_disabled, false);
 		mtk_vcodec_set_curr_ctx(ctx->dev, NULL, hw_id);
 		mtk_vcodec_dec_clock_off(&ctx->dev->pm, hw_id);
 	}

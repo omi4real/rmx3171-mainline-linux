@@ -205,6 +205,8 @@ struct mtk_vcodec_dev {
 	struct workqueue_struct *decode_workqueue;
 	struct mutex dev_mutex;
 	int dec_irq[MTK_VDEC_HW_NUM];
+	atomic_t unexpected_irq_cnt;
+	bool irq_storm_disabled;
 	struct semaphore dec_sem[MTK_VDEC_HW_NUM];
 
 	struct mtk_vcodec_pm pm;

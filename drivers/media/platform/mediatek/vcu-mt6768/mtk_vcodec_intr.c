@@ -105,10 +105,30 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	ctx->irq_status = dec_done_status;
 	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
 	    MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) {
-		pr_warn_ratelimited("mtk-vcodec-dec: unexpected IRQ misc[0xa4]=0x%08x\n",
-				    dec_done_status);
+		unsigned int vdecsys0 = 0, vdecsys8 = 0;
+		u32 misc04, vld_e8;
+		int cnt;
+
+		if (dev->vdecsys) {
+			regmap_read(dev->vdecsys, 0x0, &vdecsys0);
+			regmap_read(dev->vdecsys, 0x8, &vdecsys8);
+		}
+		misc04 = readl(dev->dec_reg_base[VDEC_MISC] + 0x04);
+		vld_e8 = readl(dev->dec_reg_base[VDEC_VLD] + 0xe8);
+		cnt = atomic_inc_return(&dev->unexpected_irq_cnt);
+		pr_warn_ratelimited("mtk-vcodec-dec: unexpected IRQ #%d vdecsys[0]=0x%08x vdecsys[8]=0x%08x misc[0xa4]=0x%08x misc[0x04]=0x%08x vld[0xe8]=0x%08x\n",
+				    cnt, vdecsys0, vdecsys8, dec_done_status,
+				    misc04, vld_e8);
+		if (cnt == 16) {
+			WRITE_ONCE(dev->irq_storm_disabled, true);
+			disable_irq_nosync(irq);
+			pr_err("mtk-vcodec-dec: storm fuse tripped after %d unexpected IRQs, disabled irq %d\n",
+			       cnt, irq);
+		}
 		return IRQ_HANDLED;
 	}
+
+	atomic_set(&dev->unexpected_irq_cnt, 0);
 
 	/* Clear interrupt */
 	writel(readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG, vdec_misc_addr);
