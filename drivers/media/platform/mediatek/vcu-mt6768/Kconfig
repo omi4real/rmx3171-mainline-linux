@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MEDIATEK_MT6768_VCU
+	tristate "MediaTek MT6768 Video Communication Unit (VCU) bridge"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on IOMMU_API
+	select DMA_SHARED_BUFFER
+	help
+	  Out-of-tree-style forward-ported MediaTek MT6768/MT6769Z VCU bridge
+	  exposing /dev/vcu and a dma-buf/IOMMU-backed /dev/ion compatibility
+	  shim for the stock 32-bit userspace vpud daemon.
+
+config VIDEO_MEDIATEK_MT6768_VDEC
+	tristate "MediaTek MT6768 VCU-backed V4L2 stateful video decoder"
+	depends on VIDEO_MEDIATEK_MT6768_VCU
+	depends on VIDEO_DEV && MEDIA_SUPPORT
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	select REGMAP_MMIO
+	select MFD_SYSCON
+	help
+	  V4L2 M2M stateful video decoder driver for MediaTek MT6768/MT6769Z
+	  backed by mtk-vcu-mt6768, using mainline mtk-iommu, PM domains,
+	  and direct GIC_SPI 246 completion interrupts (no GCE/DVFSRC needed).

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Copyright (c) 2016 MediaTek Inc.
+ * Adapted for mainline Linux 7.4 on MT6768/MT6769Z:
+ * - Reads vdecsys active status via syscon regmap (fast_io, hardirq-safe).
+ * - Guards NULL ctx in hardirq handler and requests IRQ with IRQF_NO_AUTOEN.
+ * - Captures optional debugfs MMIO snapshots for clean-room Path A RE.
+ */
+
+#include <linux/atomic.h>
+#include <linux/errno.h>
+#include <linux/io.h>
+#include <linux/ktime.h>
+#include <linux/string.h>
+#include <linux/wait.h>
+
+#include "mtk_vcodec_drv.h"
+#include "mtk_vcodec_intr.h"
+#include "mtk_vcodec_util.h"
+
+void mtk_vdec_mmio_snapshot(struct mtk_vcodec_dev *dev, const char *tag)
+{
+	struct vdec_mmio_snapshot *snap;
+	u32 off, val, cnt = 0;
+
+	if (!dev || !READ_ONCE(dev->mmio_trace_en) || !dev->mmio_trace_buf)
+		return;
+	if (atomic_read(&dev->pm.pwr_refcnt) <= 0)
+		return;
+	if (!dev->dec_reg_base[VDEC_VLD] || !dev->dec_reg_base[VDEC_MISC])
+		return;
+
+	mutex_lock(&dev->mmio_trace_lock);
+	snap = &dev->mmio_trace_buf[dev->mmio_trace_idx % VDEC_MMIO_TRACE_SLOTS];
+	snap->ts_ns = ktime_get_ns();
+	strscpy(snap->tag, tag ?: "snap", sizeof(snap->tag));
+
+	for (off = 0; off < 0x1000 && cnt < VDEC_MMIO_TRACE_REGS_MAX; off += 4) {
+		val = readl(dev->dec_reg_base[VDEC_VLD] + off);
+		if (val) {
+			snap->regs[cnt].off = off;
+			snap->regs[cnt].val = val;
+			cnt++;
+		}
+	}
+	for (off = 0; off < 0x400 && cnt < VDEC_MMIO_TRACE_REGS_MAX; off += 4) {
+		val = readl(dev->dec_reg_base[VDEC_MISC] + off);
+		if (val) {
+			snap->regs[cnt].off = 0x5000U + off;
+			snap->regs[cnt].val = val;
+			cnt++;
+		}
+	}
+
+	snap->count = cnt;
+	dev->mmio_trace_idx++;
+	if (dev->mmio_trace_count < VDEC_MMIO_TRACE_SLOTS)
+		dev->mmio_trace_count++;
+	mutex_unlock(&dev->mmio_trace_lock);
+}
+EXPORT_SYMBOL_GPL(mtk_vdec_mmio_snapshot);
+
+int mtk_vcodec_wait_for_done_ctx(struct mtk_vcodec_ctx *ctx, int core_id,
+				 int command, unsigned int timeout_ms)
+{
+	int status = 0;
+	long timeout_jiff, ret;
+
+	(void)core_id;
+	timeout_jiff = msecs_to_jiffies(timeout_ms);
+	ret = wait_event_interruptible_timeout(ctx->queue[0],
+						 ctx->int_cond[0],
+						 timeout_jiff);
+	if (!ret) {
+		status = -1;
+		mtk_v4l2_err("[%d] cmd=%d wait timeout=%ums (cond=%d type=%d)",
+			     ctx->id, command, timeout_ms,
+			     ctx->int_cond[0], ctx->int_type);
+	} else if (ret == -ERESTARTSYS) {
+		status = -1;
+		mtk_v4l2_err("[%d] cmd=%d interrupted by signal",
+			     ctx->id, command);
+	}
+
+	ctx->int_cond[0] = 0;
+	ctx->int_type = 0;
+	return status;
+}
+EXPORT_SYMBOL_GPL(mtk_vcodec_wait_for_done_ctx);
+
+irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
+{
+	struct mtk_vcodec_dev *dev = priv;
+	struct mtk_vcodec_ctx *ctx;
+	unsigned int cg_status = 0;
+	unsigned int dec_done_status;
+	void __iomem *vdec_misc_addr;
+
+	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
+	if (!ctx)
+		return IRQ_HANDLED;
+
+	if (dev->vdecsys) {
+		regmap_read(dev->vdecsys, 0x0, &cg_status);
+		if (cg_status & MTK_VDEC_HW_ACTIVE) {
+			mtk_v4l2_err("DEC ISR: vdecsys active=0x%08x", cg_status);
+			return IRQ_HANDLED;
+		}
+	}
+
+	vdec_misc_addr = dev->dec_reg_base[VDEC_MISC] + MTK_VDEC_IRQ_CFG_REG;
+	dec_done_status = readl(vdec_misc_addr);
+	ctx->irq_status = dec_done_status;
+	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
+	    MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
+		return IRQ_HANDLED;
+
+	/* Clear interrupt */
+	writel(readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG, vdec_misc_addr);
+	writel(readl(vdec_misc_addr) & ~MTK_VDEC_IRQ_CLR, vdec_misc_addr);
+
+	ctx->int_cond[0] = 1;
+	wake_up_interruptible(&ctx->queue[0]);
+
+	mtk_v4l2_debug(4, "wake ctx %d dec_done_status=0x%x",
+		       ctx->id, dec_done_status);
+	return IRQ_HANDLED;
+}
+EXPORT_SYMBOL_GPL(mtk_vcodec_dec_irq_handler);
+
+int mtk_vcodec_dec_irq_setup(struct platform_device *pdev,
+			     struct mtk_vcodec_dev *dev)
+{
+	int irq, ret;
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+
+	dev->dec_irq[MTK_VDEC_CORE] = irq;
+	ret = devm_request_irq(&pdev->dev, irq, mtk_vcodec_dec_irq_handler,
+			       IRQF_NO_AUTOEN, pdev->name, dev);
+	if (ret) {
+		dev_err(&pdev->dev, "failed to request dec irq %d: %d\n",
+			irq, ret);
+		return ret;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_vcodec_dec_irq_setup);

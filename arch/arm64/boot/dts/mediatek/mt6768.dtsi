@@ -2663,6 +2663,42 @@
 			mediatek,smi = <&smi_common>;
 		};
 
+		vcu: video-vcu {
+			compatible = "mediatek,mt6768-vcu";
+			iommus = <&iommu M4U_PORT_HW_VDEC_MC_EXT>;
+			mediatek,vcuid = <0>;
+			mediatek,vcuname = "vcu";
+			mediatek,vdec-reg-range = <0x16000000 0x40000>;
+			status = "disabled";
+		};
+
+		vdec: video-codec@16020000 {
+			compatible = "mediatek,mt6768-vdec";
+			reg = <0 0x16020000 0 0x5000>,
+			      <0 0x16025000 0 0x1000>;
+			reg-names = "vld", "misc";
+			interrupts = <GIC_SPI 246 IRQ_TYPE_LEVEL_LOW>;
+			power-domains = <&spm MT6768_POWER_DOMAIN_VDEC>;
+			clocks = <&vdecsys CLK_VDEC_VDEC>,
+				 <&vdecsys CLK_VDEC_ACTIVE>,
+				 <&vdecsys CLK_VDEC_EN_ENG>,
+				 <&vdecsys CLK_VDEC_LARB1>;
+			clock-names = "vdec", "active", "en_eng", "larb1";
+			mediatek,vdecsys = <&vdecsys>;
+			mediatek,larb = <&larb1>;
+			mediatek,vcu = <&vcu>;
+			iommus = <&iommu M4U_PORT_HW_VDEC_MC_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_PP_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_VLD_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_VLD2_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_AVC_MV_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_PRED_RD_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_PRED_WR_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_PPWRAP_EXT>,
+				 <&iommu M4U_PORT_HW_VDEC_TILE_EXT>;
+			status = "disabled";
+		};
+
 		vencsys: syscon@17000000 {
 			compatible = "mediatek,mt6768-vencsys",
 				     "mediatek,mt8183-vencsys", "syscon";
