@@ -90,7 +90,6 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 {
 	struct mtk_vcodec_dev *dev = priv;
 	struct mtk_vcodec_ctx *ctx;
-	unsigned int cg_status = 0;
 	unsigned int dec_done_status;
 	void __iomem *vdec_misc_addr;
 
@@ -98,20 +97,18 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	if (!ctx)
 		return IRQ_HANDLED;
 
-	if (dev->vdecsys) {
-		regmap_read(dev->vdecsys, 0x0, &cg_status);
-		if (cg_status & MTK_VDEC_HW_ACTIVE) {
-			mtk_v4l2_err("DEC ISR: vdecsys active=0x%08x", cg_status);
-			return IRQ_HANDLED;
-		}
-	}
+	if (atomic_read(&dev->pm.pwr_refcnt) <= 0)
+		return IRQ_HANDLED;
 
 	vdec_misc_addr = dev->dec_reg_base[VDEC_MISC] + MTK_VDEC_IRQ_CFG_REG;
 	dec_done_status = readl(vdec_misc_addr);
 	ctx->irq_status = dec_done_status;
 	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
-	    MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
+	    MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) {
+		pr_warn_ratelimited("mtk-vcodec-dec: unexpected IRQ misc[0xa4]=0x%08x\n",
+				    dec_done_status);
 		return IRQ_HANDLED;
+	}
 
 	/* Clear interrupt */
 	writel(readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG, vdec_misc_addr);

@@ -25,7 +25,12 @@ static const char *const vdec_clk_names[] = {
 void mtk_dec_init_ctx_pm(struct mtk_vcodec_ctx *ctx)
 {
 	ctx->input_driven = 0;
-	ctx->user_lock_hw = 1;
+	/*
+	 * Stock MT6768 vpud 0.2.14 (libvpud_vcodec.so) leaves the eVideoLockHW
+	 * callback NULL and never sends VCU_IPIMSG_DEC_LOCK_CORE/UNLOCK_CORE,
+	 * so the kernel must power, clock, and IRQ-prepare VDEC in vdec_drv_if.
+	 */
+	ctx->user_lock_hw = 0;
 }
 
 int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)

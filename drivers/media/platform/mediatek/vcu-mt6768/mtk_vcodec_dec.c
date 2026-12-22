@@ -58,9 +58,45 @@ static void maybe_invalidate_fmt_cache(void)
 	}
 }
 
+static u32 mtk_vdec_norm_fourcc(u32 fourcc)
+{
+	if (fourcc == v4l2_fourcc('H', '2', '6', '5'))
+		return V4L2_PIX_FMT_HEVC;
+	return fourcc;
+}
+
+static bool mtk_vdec_is_std_fourcc(u32 fourcc)
+{
+	switch (fourcc) {
+	case V4L2_PIX_FMT_H264:
+	case V4L2_PIX_FMT_HEVC:
+	case V4L2_PIX_FMT_MPEG1:
+	case V4L2_PIX_FMT_MPEG2:
+	case V4L2_PIX_FMT_MPEG4:
+	case V4L2_PIX_FMT_H263:
+	case V4L2_PIX_FMT_XVID:
+	case V4L2_PIX_FMT_VP8:
+	case V4L2_PIX_FMT_VP9:
+	case V4L2_PIX_FMT_NV12:
+	case V4L2_PIX_FMT_NV12M:
+	case V4L2_PIX_FMT_YUV420:
+	case V4L2_PIX_FMT_YVU420:
+	case V4L2_PIX_FMT_YUV420M:
+	case V4L2_PIX_FMT_YVU420M:
+	case V4L2_PIX_FMT_MM21:
+	case V4L2_PIX_FMT_MT21C:
+	case V4L2_PIX_FMT_MT2110T:
+	case V4L2_PIX_FMT_MT2110R:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 {
 	unsigned int i;
+	int nv12_idx = -1, mm21_idx = -1, first_cap_idx = -1;
 
 	maybe_invalidate_fmt_cache();
 	if (mtk_video_formats[0].fourcc != 0)
@@ -73,11 +109,14 @@ static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 	}
 
 	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		if (mtk_video_formats[i].fourcc != 0)
+		if (mtk_video_formats[i].fourcc != 0) {
+			mtk_video_formats[i].fourcc =
+				mtk_vdec_norm_fourcc(mtk_video_formats[i].fourcc);
 			mtk_v4l2_debug(1, "fmt[%u] fourcc=0x%x type=%u planes=%u",
 				       i, mtk_video_formats[i].fourcc,
 				       mtk_video_formats[i].type,
 				       mtk_video_formats[i].num_planes);
+		}
 	}
 	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
 		if (mtk_video_formats[i].fourcc != 0 &&
@@ -87,12 +126,24 @@ static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 		}
 	}
 	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		if (mtk_video_formats[i].fourcc != 0 &&
-		    mtk_video_formats[i].type == MTK_FMT_FRAME) {
-			default_cap_fmt_idx = i;
-			break;
-		}
+		if (mtk_video_formats[i].fourcc == 0 ||
+		    mtk_video_formats[i].type != MTK_FMT_FRAME)
+			continue;
+		if (first_cap_idx < 0)
+			first_cap_idx = (int)i;
+		if (mtk_video_formats[i].fourcc == V4L2_PIX_FMT_NV12 &&
+		    nv12_idx < 0)
+			nv12_idx = (int)i;
+		if (mtk_video_formats[i].fourcc == V4L2_PIX_FMT_MM21 &&
+		    mm21_idx < 0)
+			mm21_idx = (int)i;
 	}
+	if (nv12_idx >= 0)
+		default_cap_fmt_idx = (unsigned int)nv12_idx;
+	else if (mm21_idx >= 0)
+		default_cap_fmt_idx = (unsigned int)mm21_idx;
+	else if (first_cap_idx >= 0)
+		default_cap_fmt_idx = (unsigned int)first_cap_idx;
 }
 
 static struct mtk_video_fmt *mtk_vdec_find_format(struct mtk_vcodec_ctx *ctx,
@@ -1062,6 +1113,13 @@ static int vidioc_vdec_s_fmt(struct file *file, void *priv,
 				return -EINVAL;
 			}
 			vdec_if_set_param(ctx, SET_PARAM_FRAME_SIZE, size);
+			{
+				unsigned int num_planes =
+					ctx->q_data[MTK_Q_DATA_DST].fmt ?
+					ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes : 1U;
+				vdec_if_set_param(ctx, SET_PARAM_FB_NUM_PLANES,
+						  &num_planes);
+			}
 			ctx->state = MTK_STATE_INIT;
 		}
 	} else {
@@ -1096,6 +1154,12 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 		if (vdec_if_get_param(ctx, GET_PARAM_CAPABILITY_FRAME_SIZES,
 				      &mtk_vdec_framesizes))
 			return -EINVAL;
+		for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
+			if (mtk_vdec_framesizes[i].fourcc != 0)
+				mtk_vdec_framesizes[i].fourcc =
+					mtk_vdec_norm_fourcc(
+						mtk_vdec_framesizes[i].fourcc);
+		}
 	}
 
 	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT &&
@@ -1136,6 +1200,9 @@ static int vidioc_enum_fmt(struct mtk_vcodec_ctx *ctx, struct v4l2_fmtdesc *f,
 		return -EINVAL;
 
 	f->pixelformat = mtk_video_formats[i].fourcc;
+	if (!mtk_vdec_is_std_fourcc(f->pixelformat))
+		snprintf(f->description, sizeof(f->description),
+			 "MediaTek %.4s", (const char *)&f->pixelformat);
 	f->flags = 0;
 	memset(f->reserved, 0, sizeof(f->reserved));
 
@@ -1440,6 +1507,11 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 
 	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
 	dst_q_data->fmt = mtk_find_fmt_by_pixel(ctx->last_decoded_picinfo.fourcc);
+	{
+		unsigned int num_planes = dst_q_data->fmt->num_planes;
+
+		vdec_if_set_param(ctx, SET_PARAM_FB_NUM_PLANES, &num_planes);
+	}
 	for (i = 0; i < dst_q_data->fmt->num_planes; i++) {
 		dst_q_data->sizeimage[i] = ctx->last_decoded_picinfo.fb_sz[i];
 		dst_q_data->bytesperline[i] = ctx->last_decoded_picinfo.buf_w;

@@ -194,7 +194,8 @@ static int vdec_decode(unsigned long h_vdec, struct mtk_vcodec_mem *bs,
 	if (!bs)
 		return vcu_dec_reset(vcu);
 
-	num_planes = fb ? min_t(unsigned int, inst->vsi->dec.fb_num_planes,
+	num_planes = fb ? min_t(unsigned int,
+				inst->vsi->dec.fb_num_planes ?: fb->num_planes,
 				VIDEO_MAX_PLANES) : 0U;
 
 	inst->vsi->dec.vdec_bs_va = (u64)(uintptr_t)bs;
