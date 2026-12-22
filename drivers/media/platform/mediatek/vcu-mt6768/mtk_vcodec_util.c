@@ -62,13 +62,13 @@ struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx)
 		return NULL;
 	}
 
-	dst_buf = v4l2_m2m_next_dst_buf(ctx->m2m_ctx);
-	if (!dst_buf) {
+	dst_vb2_v4l2 = v4l2_m2m_next_dst_buf(ctx->m2m_ctx);
+	if (!dst_vb2_v4l2) {
 		mtk_v4l2_debug(4, "[%d] No free framebuffer in v4l2", ctx->id);
 		return NULL;
 	}
 
-	dst_vb2_v4l2 = to_vb2_v4l2_buffer(dst_buf);
+	dst_buf = &dst_vb2_v4l2->vb2_buf;
 	dst_buf_info = container_of(dst_vb2_v4l2, struct mtk_video_dec_buf, vb);
 	pfb = &dst_buf_info->frame_buffer;
 	pfb->num_planes = dst_vb2_v4l2->vb2_buf.num_planes;

@@ -485,8 +485,8 @@ static void vcu_ion_handle_free(struct vcu_ion_handle *h)
 		return;
 	if (h->attached_by_us && h->attach) {
 		if (h->sgt)
-			dma_buf_unmap_attachment_unlocked(h->attach, h->sgt,
-							  DMA_BIDIRECTIONAL);
+			dma_buf_unmap_sgt_unlocked(h->attach, h->sgt,
+						   DMA_BIDIRECTIONAL);
 		dma_buf_detach(h->dmabuf, h->attach);
 	}
 	if (h->dmabuf)
@@ -625,8 +625,8 @@ static int vcu_ion_do_import(struct vcu_ion_client *client, int fd,
 			return ret;
 		}
 		h->attached_by_us = true;
-		h->sgt = dma_buf_map_attachment_unlocked(h->attach,
-							 DMA_BIDIRECTIONAL);
+		h->sgt = dma_buf_map_sgt_unlocked(h->attach,
+						  DMA_BIDIRECTIONAL);
 		if (IS_ERR(h->sgt)) {
 			ret = PTR_ERR(h->sgt);
 			h->sgt = NULL;
@@ -828,7 +828,6 @@ static long vcu_ion_compat_ioctl(struct file *file, unsigned int cmd,
 		d32.handle = handle;
 		return copy_to_user(uarg, &d32, sizeof(d32)) ? -EFAULT : 0;
 	}
-	case COMPAT_ION_IOC_FREE:
 	case ION_IOC_FREE:
 	case ION_IOC_SHARE:
 	case ION_IOC_MAP:
