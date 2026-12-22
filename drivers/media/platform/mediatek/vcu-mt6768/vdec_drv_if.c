@@ -12,6 +12,7 @@
 #include "mtk_vcodec_dec_pm.h"
 #include "vdec_drv_base.h"
 #include "vdec_drv_if.h"
+#include "vdec_vcu_if.h"
 
 int vdec_if_init(struct mtk_vcodec_ctx *ctx, unsigned int fourcc)
 {
