@@ -483,6 +483,8 @@ static int vcu_mva_alloc(struct mtk_vcu *vcu, struct mem_obj *m)
 	m->va = CODEC_MSK((uintptr_t)vcu->mva_bufs[idx].vaddr);
 	m->pa = 0;
 	mutex_unlock(&vcu->mva_lock);
+	pr_info_ratelimited("[VCU] mva_alloc iova=0x%llx len=%zu\n",
+			    (unsigned long long)m->iova, aligned);
 	return 0;
 }
 

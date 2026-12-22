@@ -244,6 +244,18 @@ static int vdec_decode(unsigned long h_vdec, struct mtk_vcodec_mem *bs,
 	data[0] = (unsigned int)bs->size;
 	data[1] = (unsigned int)bs->length;
 	data[2] = (unsigned int)bs->flags;
+	{
+		int dcnt = atomic_inc_return(&inst->ctx->dev->dec_log_cnt);
+
+		if (dcnt <= 4)
+			pr_info("mtk-vcodec-dec: dec[%d] bs_dma=0x%llx sz=%zu len=%zu fb_dma=0x%llx,0x%llx planes=%u\n",
+				dcnt, (unsigned long long)bs->dma_addr,
+				bs->size, bs->length,
+				fb ? (unsigned long long)fb->fb_base[0].dma_addr : 0ULL,
+				(fb && num_planes > 1) ?
+					(unsigned long long)fb->fb_base[1].dma_addr : 0ULL,
+				num_planes);
+	}
 	ret = vcu_dec_start(vcu, data, 3, bs, fb, fds, num_fds);
 
 	/* Queue fd teardown strictly in vpud's own context and reset trackers */

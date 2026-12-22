@@ -161,6 +161,9 @@ static struct mtk_video_fmt *mtk_vdec_find_format(struct mtk_vcodec_ctx *ctx,
 	return NULL;
 }
 
+static bool vdec_compat_nv12 = true;
+module_param(vdec_compat_nv12, bool, 0644);
+
 static struct mtk_video_fmt *mtk_find_fmt_by_pixel(unsigned int pixelformat)
 {
 	unsigned int k;
@@ -170,6 +173,24 @@ static struct mtk_video_fmt *mtk_find_fmt_by_pixel(unsigned int pixelformat)
 			return &mtk_video_formats[k];
 	}
 	return &mtk_video_formats[default_cap_fmt_idx];
+}
+
+static struct mtk_video_fmt *mtk_vdec_resolve_cap_fmt(struct mtk_q_data *q_data,
+						      u32 pic_fourcc)
+{
+	struct mtk_video_fmt *pic_fmt = mtk_find_fmt_by_pixel(pic_fourcc);
+
+	if (vdec_compat_nv12 &&
+	    (pic_fourcc == v4l2_fourcc('M', '2', '1', 'S') ||
+	     pic_fourcc == V4L2_PIX_FMT_MM21)) {
+		if (q_data->fmt &&
+		    q_data->fmt->num_planes == pic_fmt->num_planes &&
+		    mtk_vdec_is_std_fourcc(q_data->fmt->fourcc))
+			return q_data->fmt;
+		if (pic_fourcc == v4l2_fourcc('M', '2', '1', 'S'))
+			return mtk_find_fmt_by_pixel(V4L2_PIX_FMT_NV12);
+	}
+	return pic_fmt;
 }
 
 static struct mtk_q_data *mtk_vdec_get_q_data(struct mtk_vcodec_ctx *ctx,
@@ -1243,7 +1264,8 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 	    ctx->state >= MTK_STATE_HEADER) {
-		q_data->fmt = mtk_find_fmt_by_pixel(ctx->picinfo.fourcc);
+		q_data->fmt = mtk_vdec_resolve_cap_fmt(q_data,
+						       ctx->picinfo.fourcc);
 		q_data->coded_width = ctx->picinfo.buf_w;
 		q_data->coded_height = ctx->picinfo.buf_h;
 		pix_mp->width = q_data->coded_width;
@@ -1251,7 +1273,16 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 		pix_mp->num_planes = q_data->fmt->num_planes;
 		pix_mp->pixelformat = q_data->fmt->fourcc;
 		for (i = 0; i < pix_mp->num_planes; i++) {
-			q_data->sizeimage[i] = ctx->picinfo.fb_sz[i];
+			unsigned int sz = ctx->picinfo.fb_sz[i];
+
+			if (!sz) {
+				sz = q_data->coded_width * q_data->coded_height;
+				if (pix_mp->num_planes == 1)
+					sz = sz * 3 / 2;
+				else if (i == 1)
+					sz /= 2;
+			}
+			q_data->sizeimage[i] = sz;
 			q_data->bytesperline[i] = ctx->last_decoded_picinfo.buf_w;
 			pix_mp->plane_fmt[i].bytesperline = q_data->bytesperline[i];
 			pix_mp->plane_fmt[i].sizeimage = q_data->sizeimage[i];
@@ -1506,14 +1537,37 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 		return;
 
 	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
-	dst_q_data->fmt = mtk_find_fmt_by_pixel(ctx->last_decoded_picinfo.fourcc);
+	dst_q_data->fmt = mtk_vdec_resolve_cap_fmt(dst_q_data,
+						   ctx->last_decoded_picinfo.fourcc);
 	{
 		unsigned int num_planes = dst_q_data->fmt->num_planes;
+		u32 raw = ctx->last_decoded_picinfo.fourcc;
+		u32 mapped = dst_q_data->fmt->fourcc;
+
+		pr_info("mtk-vcodec-dec: header %ux%u (buf %ux%u) vpud=%.4s -> v4l2=%.4s planes=%u fb_sz=%u,%u\n",
+			ctx->last_decoded_picinfo.pic_w,
+			ctx->last_decoded_picinfo.pic_h,
+			ctx->last_decoded_picinfo.buf_w,
+			ctx->last_decoded_picinfo.buf_h,
+			(const char *)&raw, (const char *)&mapped,
+			num_planes,
+			ctx->last_decoded_picinfo.fb_sz[0],
+			ctx->last_decoded_picinfo.fb_sz[1]);
 
 		vdec_if_set_param(ctx, SET_PARAM_FB_NUM_PLANES, &num_planes);
 	}
 	for (i = 0; i < dst_q_data->fmt->num_planes; i++) {
-		dst_q_data->sizeimage[i] = ctx->last_decoded_picinfo.fb_sz[i];
+		unsigned int sz = ctx->last_decoded_picinfo.fb_sz[i];
+
+		if (!sz) {
+			sz = ctx->last_decoded_picinfo.buf_w *
+			     ctx->last_decoded_picinfo.buf_h;
+			if (dst_q_data->fmt->num_planes == 1)
+				sz = sz * 3 / 2;
+			else if (i == 1)
+				sz /= 2;
+		}
+		dst_q_data->sizeimage[i] = sz;
 		dst_q_data->bytesperline[i] = ctx->last_decoded_picinfo.buf_w;
 	}
 

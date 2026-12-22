@@ -4,6 +4,7 @@
  * Backed entirely by mainline dma_alloc_coherent + dma-buf + mtk-iommu.
  */
 
+#include <linux/atomic.h>
 #include <linux/build_bug.h>
 #include <linux/compat.h>
 #include <linux/dma-buf.h>
@@ -350,6 +351,7 @@ struct vcu_ion_client {
 static struct device *g_ion_vcu_dev;
 static DEFINE_MUTEX(g_ion_reg_lock);
 static LIST_HEAD(g_ion_reg_list);
+static atomic_t ion_dbg_cnt;
 
 static int vcu_ion_dmabuf_attach(struct dma_buf *dbuf,
 				 struct dma_buf_attachment *attach)
@@ -595,6 +597,9 @@ static int vcu_ion_do_alloc(struct vcu_ion_client *client, size_t len,
 	}
 
 	*out_handle = id;
+	if (atomic_inc_return(&ion_dbg_cnt) <= 16)
+		pr_info("vcu-ion: alloc h=%d iova=0x%llx size=%zu\n",
+			id, (unsigned long long)buf->iova, aligned);
 	return 0;
 }
 
@@ -660,6 +665,10 @@ static int vcu_ion_do_import(struct vcu_ion_client *client, int fd,
 	}
 
 	*out_handle = id;
+	if (atomic_inc_return(&ion_dbg_cnt) <= 16)
+		pr_info("vcu-ion: import fd=%d h=%d iova=0x%llx size=%zu reg=%d\n",
+			fd, id, (unsigned long long)h->iova, h->size,
+			!h->attached_by_us);
 	return 0;
 }
 
@@ -671,6 +680,7 @@ static int vcu_ion_do_free(struct vcu_ion_client *client, int handle)
 	h = idr_find(&client->handles, handle);
 	if (!h) {
 		mutex_unlock(&client->lock);
+		pr_info_ratelimited("vcu-ion: free invalid handle=%d\n", handle);
 		return -EINVAL;
 	}
 	if (--h->refcnt > 0) {

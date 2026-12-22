@@ -222,6 +222,14 @@ static void mtk_vdec_slice1_hwid_probe(struct mtk_vcodec_dev *dev)
 		return;
 	}
 
+	mtk_vdec_dump_hw_state(dev, "probe_after_clkon");
+	if (dev->vdecsys) {
+		regmap_write(dev->vdecsys, 0x18, 1);
+		mtk_vdec_dump_hw_state(dev, "probe_dcm1");
+		regmap_write(dev->vdecsys, 0x18, 0);
+		mtk_vdec_dump_hw_state(dev, "probe_dcm0");
+	}
+
 	if (dev->vdecsys) {
 		regmap_read(dev->vdecsys, 0x0, &vdecsys0);
 		regmap_read(dev->vdecsys, 0x8, &vdecsys8);
@@ -312,6 +320,12 @@ static int mtk_vcodec_dec_probe(struct platform_device *pdev)
 	mutex_init(&dev->dev_mutex);
 	mutex_init(&dev->mmio_trace_lock);
 	spin_lock_init(&dev->irqlock);
+
+	dev->dbg_larb1 = devm_ioremap(&pdev->dev, 0x16010000, 0x1000);
+	dev->dbg_spm = devm_ioremap(&pdev->dev, 0x10006000, 0x1000);
+	dev->dbg_infra = devm_ioremap(&pdev->dev, 0x10001000, 0x1000);
+	dev->dbg_smi = devm_ioremap(&pdev->dev, 0x14002000, 0x1000);
+	dev->dbg_mmsys = devm_ioremap(&pdev->dev, 0x14000000, 0x1000);
 
 	/* Slice 1 HW-ID smoke check, immediately releasing PD back to off-0 */
 	mtk_vdec_slice1_hwid_probe(dev);

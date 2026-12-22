@@ -2,6 +2,7 @@
 #ifndef _MTK_VCODEC_DRV_H_
 #define _MTK_VCODEC_DRV_H_
 
+#include <linux/atomic.h>
 #include <linux/debugfs.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -206,8 +207,17 @@ struct mtk_vcodec_dev {
 	struct mutex dev_mutex;
 	int dec_irq[MTK_VDEC_HW_NUM];
 	atomic_t unexpected_irq_cnt;
+	atomic_t prep_log_cnt;
+	atomic_t dec_log_cnt;
 	bool irq_storm_disabled;
 	struct semaphore dec_sem[MTK_VDEC_HW_NUM];
+
+	/* Temporary v6 diagnostic MMIO mappings (devm_ioremap, unreserved) */
+	void __iomem *dbg_larb1;
+	void __iomem *dbg_spm;
+	void __iomem *dbg_infra;
+	void __iomem *dbg_smi;
+	void __iomem *dbg_mmsys;
 
 	struct mtk_vcodec_pm pm;
 	unsigned int dec_capability;

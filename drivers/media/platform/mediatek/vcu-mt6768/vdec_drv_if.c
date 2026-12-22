@@ -178,6 +178,8 @@ void vdec_decode_prepare(void *ctx_prepare, unsigned int hw_id)
 			return;
 		}
 		mtk_vcodec_set_curr_ctx(ctx->dev, ctx, hw_id);
+		if (atomic_inc_return(&ctx->dev->prep_log_cnt) <= 3)
+			mtk_vdec_dump_hw_state(ctx->dev, "decode_prepare");
 		if (ctx->dev->dec_irq[hw_id] > 0) {
 			atomic_set(&ctx->dev->unexpected_irq_cnt, 0);
 			WRITE_ONCE(ctx->dev->irq_storm_disabled, false);
