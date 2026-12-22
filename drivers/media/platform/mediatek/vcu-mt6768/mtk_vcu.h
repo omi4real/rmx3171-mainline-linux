@@ -12,6 +12,11 @@
 #include <linux/types.h>
 #include <linux/videodev2.h>
 
+struct files_struct;
+struct mutex;
+struct task_struct;
+struct vb2_buffer;
+
 typedef int (*ipi_handler_t)(void *data, unsigned int len, void *priv);
 
 enum ipi_id {

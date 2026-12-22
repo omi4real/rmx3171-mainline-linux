@@ -5,6 +5,12 @@
 #include <linux/dma-buf.h>
 #include "mtk_vcu.h"
 
+struct mtk_vcodec_ctx;
+struct mtk_vcodec_mem;
+struct mutex;
+struct vdec_fb;
+struct vdec_vsi;
+
 struct vdec_vcu_inst {
 	wait_queue_head_t wq;
 	int signaled;
