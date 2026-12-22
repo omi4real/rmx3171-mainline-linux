@@ -13,13 +13,10 @@
 #include "mtk_vcodec_util.h"
 
 bool mtk_vcodec_dbg;
-EXPORT_SYMBOL_GPL(mtk_vcodec_dbg);
 
 bool mtk_vcodec_perf;
-EXPORT_SYMBOL_GPL(mtk_vcodec_perf);
 
 int mtk_v4l2_dbg_level;
-EXPORT_SYMBOL_GPL(mtk_v4l2_dbg_level);
 
 void mtk_vcodec_set_curr_ctx(struct mtk_vcodec_dev *dev,
 			     struct mtk_vcodec_ctx *ctx, unsigned int hw_id)
@@ -32,7 +29,6 @@ void mtk_vcodec_set_curr_ctx(struct mtk_vcodec_dev *dev,
 	dev->curr_dec_ctx[hw_id] = ctx;
 	spin_unlock_irqrestore(&dev->irqlock, flags);
 }
-EXPORT_SYMBOL_GPL(mtk_vcodec_set_curr_ctx);
 
 struct mtk_vcodec_ctx *mtk_vcodec_get_curr_ctx(struct mtk_vcodec_dev *dev,
 					       unsigned int hw_id)
@@ -47,7 +43,6 @@ struct mtk_vcodec_ctx *mtk_vcodec_get_curr_ctx(struct mtk_vcodec_dev *dev,
 	spin_unlock_irqrestore(&dev->irqlock, flags);
 	return ctx;
 }
-EXPORT_SYMBOL_GPL(mtk_vcodec_get_curr_ctx);
 
 struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx)
 {
@@ -93,7 +88,6 @@ struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx)
 	v4l2_m2m_dst_buf_remove(ctx->m2m_ctx);
 	return pfb;
 }
-EXPORT_SYMBOL_GPL(mtk_vcodec_get_fb);
 
 void v4l2_m2m_buf_queue_check(struct v4l2_m2m_ctx *m2m_ctx,
 			      struct vb2_v4l2_buffer *vbuf)
@@ -110,4 +104,3 @@ void v4l2_m2m_buf_queue_check(struct v4l2_m2m_ctx *m2m_ctx,
 	}
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 }
-EXPORT_SYMBOL_GPL(v4l2_m2m_buf_queue_check);

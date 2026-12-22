@@ -182,7 +182,6 @@ void vdec_decode_prepare(void *ctx_prepare, unsigned int hw_id)
 			enable_irq(ctx->dev->dec_irq[hw_id]);
 	}
 }
-EXPORT_SYMBOL_GPL(vdec_decode_prepare);
 
 void vdec_decode_unprepare(void *ctx_unprepare, unsigned int hw_id)
 {
@@ -206,4 +205,3 @@ void vdec_decode_unprepare(void *ctx_unprepare, unsigned int hw_id)
 
 	mtk_vdec_unlock(ctx, hw_id);
 }
-EXPORT_SYMBOL_GPL(vdec_decode_unprepare);

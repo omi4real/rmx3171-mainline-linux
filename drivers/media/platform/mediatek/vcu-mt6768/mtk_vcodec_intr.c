@@ -58,7 +58,6 @@ void mtk_vdec_mmio_snapshot(struct mtk_vcodec_dev *dev, const char *tag)
 		dev->mmio_trace_count++;
 	mutex_unlock(&dev->mmio_trace_lock);
 }
-EXPORT_SYMBOL_GPL(mtk_vdec_mmio_snapshot);
 
 int mtk_vcodec_wait_for_done_ctx(struct mtk_vcodec_ctx *ctx, int core_id,
 				 int command, unsigned int timeout_ms)
@@ -86,7 +85,6 @@ int mtk_vcodec_wait_for_done_ctx(struct mtk_vcodec_ctx *ctx, int core_id,
 	ctx->int_type = 0;
 	return status;
 }
-EXPORT_SYMBOL_GPL(mtk_vcodec_wait_for_done_ctx);
 
 irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 {
@@ -126,7 +124,6 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 		       ctx->id, dec_done_status);
 	return IRQ_HANDLED;
 }
-EXPORT_SYMBOL_GPL(mtk_vcodec_dec_irq_handler);
 
 int mtk_vcodec_dec_irq_setup(struct platform_device *pdev,
 			     struct mtk_vcodec_dev *dev)
@@ -147,4 +144,3 @@ int mtk_vcodec_dec_irq_setup(struct platform_device *pdev,
 	}
 	return 0;
 }
-EXPORT_SYMBOL_GPL(mtk_vcodec_dec_irq_setup);
