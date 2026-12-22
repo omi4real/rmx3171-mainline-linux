@@ -339,6 +339,7 @@ struct vcu_ion_handle {
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	bool attached_by_us;
+	int refcnt;
 };
 
 struct vcu_ion_client {
@@ -583,6 +584,7 @@ static int vcu_ion_do_alloc(struct vcu_ion_client *client, size_t len,
 	h->dmabuf = dbuf;
 	h->iova = buf->iova;
 	h->size = aligned;
+	h->refcnt = 1;
 
 	mutex_lock(&client->lock);
 	id = idr_alloc(&client->handles, h, 1, 0, GFP_KERNEL);
@@ -611,6 +613,7 @@ static int vcu_ion_do_import(struct vcu_ion_client *client, int fd,
 	mutex_lock(&client->lock);
 	idr_for_each_entry(&client->handles, h, id) {
 		if (h->dmabuf == dbuf) {
+			h->refcnt++;
 			mutex_unlock(&client->lock);
 			dma_buf_put(dbuf);
 			*out_handle = id;
@@ -625,6 +628,7 @@ static int vcu_ion_do_import(struct vcu_ion_client *client, int fd,
 		return -ENOMEM;
 	}
 	h->dmabuf = dbuf;
+	h->refcnt = 1;
 
 	if (!vcu_ion_lookup_registered(dbuf, &h->iova, &h->size)) {
 		h->attach = dma_buf_attach(dbuf, g_ion_vcu_dev);
@@ -664,10 +668,17 @@ static int vcu_ion_do_free(struct vcu_ion_client *client, int handle)
 	struct vcu_ion_handle *h;
 
 	mutex_lock(&client->lock);
-	h = idr_remove(&client->handles, handle);
-	mutex_unlock(&client->lock);
-	if (!h)
+	h = idr_find(&client->handles, handle);
+	if (!h) {
+		mutex_unlock(&client->lock);
 		return -EINVAL;
+	}
+	if (--h->refcnt > 0) {
+		mutex_unlock(&client->lock);
+		return 0;
+	}
+	idr_remove(&client->handles, handle);
+	mutex_unlock(&client->lock);
 	vcu_ion_handle_free(h);
 	return 0;
 }

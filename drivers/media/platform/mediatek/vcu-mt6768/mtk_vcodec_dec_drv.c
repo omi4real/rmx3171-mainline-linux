@@ -149,7 +149,7 @@ err_ctrls:
 static int fops_vcodec_release(struct file *file)
 {
 	struct mtk_vcodec_dev *dev = video_drvdata(file);
-	struct mtk_vcodec_ctx *ctx = fh_to_ctx(file->private_data);
+	struct mtk_vcodec_ctx *ctx = file_to_ctx(file);
 
 	mutex_lock(&dev->dev_mutex);
 	mtk_vcodec_dec_empty_queues(file, ctx);
