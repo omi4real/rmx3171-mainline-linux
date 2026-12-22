@@ -5,7 +5,10 @@
 #include <media/videobuf2-core.h>
 #include <media/videobuf2-v4l2.h>
 
+#include "mtk_vcodec_util.h"
+
 struct file;
+struct mtk_vcodec_ctx;
 
 #define VCODEC_CAPABILITY_4K_DISABLED	0x10
 #define VCODEC_DEC_4K_CODED_WIDTH	4096U

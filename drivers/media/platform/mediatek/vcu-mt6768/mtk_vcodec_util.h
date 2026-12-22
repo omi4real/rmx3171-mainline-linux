@@ -27,6 +27,7 @@ enum mtk_vcodec_flags {
 
 struct mtk_vcodec_ctx;
 struct mtk_vcodec_dev;
+struct vb2_v4l2_buffer;
 struct vdec_fb;
 struct v4l2_m2m_ctx;
 
@@ -68,6 +69,7 @@ struct mtk_vcodec_ctx *mtk_vcodec_get_curr_ctx(struct mtk_vcodec_dev *dev,
 					       unsigned int hw_id);
 struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx);
 int mtk_vdec_put_fb(struct mtk_vcodec_ctx *ctx, int type);
-void v4l2_m2m_buf_queue_check(struct v4l2_m2m_ctx *m2m_ctx, void *vbuf);
+void v4l2_m2m_buf_queue_check(struct v4l2_m2m_ctx *m2m_ctx,
+			      struct vb2_v4l2_buffer *vbuf);
 
 #endif /* _MTK_VCODEC_UTIL_H_ */

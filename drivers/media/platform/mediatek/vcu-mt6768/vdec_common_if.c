@@ -489,13 +489,13 @@ static int vdec_set_param(unsigned long h_vdec, enum vdec_set_param_type type,
 	case SET_PARAM_CRC_PATH:
 		if (!inst->vsi)
 			return -EINVAL;
-		strscpy(inst->vsi->crc_path, (char *)(*(uintptr_t *)in),
+		strscpy((char *)inst->vsi->crc_path, (char *)(*(uintptr_t *)in),
 			sizeof(inst->vsi->crc_path));
 		return 0;
 	case SET_PARAM_GOLDEN_PATH:
 		if (!inst->vsi)
 			return -EINVAL;
-		strscpy(inst->vsi->golden_path, (char *)(*(uintptr_t *)in),
+		strscpy((char *)inst->vsi->golden_path, (char *)(*(uintptr_t *)in),
 			sizeof(inst->vsi->golden_path));
 		return 0;
 	case SET_PARAM_FB_NUM_PLANES:

@@ -95,7 +95,8 @@ struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx)
 }
 EXPORT_SYMBOL_GPL(mtk_vcodec_get_fb);
 
-void v4l2_m2m_buf_queue_check(struct v4l2_m2m_ctx *m2m_ctx, void *vbuf)
+void v4l2_m2m_buf_queue_check(struct v4l2_m2m_ctx *m2m_ctx,
+			      struct vb2_v4l2_buffer *vbuf)
 {
 	struct v4l2_m2m_buffer *b = container_of(vbuf,
 						 struct v4l2_m2m_buffer, vb);
