@@ -2671,7 +2671,7 @@
 
 		vdec: video-codec@16020000 {
 			compatible = "mediatek,mt6768-vdec";
-			reg = <0 0x16020000 0 0x5000>,
+			reg = <0 0x16020000 0 0x400>,
 			      <0 0x16025000 0 0x1000>;
 			reg-names = "vld", "misc";
 			interrupts = <GIC_SPI 246 IRQ_TYPE_LEVEL_LOW>;

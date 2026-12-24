@@ -14,7 +14,6 @@
 #include <linux/string.h>
 #include <linux/wait.h>
 
-#include "mtk_vcodec_dec_pm.h"
 #include "mtk_vcodec_drv.h"
 #include "mtk_vcodec_intr.h"
 #include "mtk_vcodec_util.h"
@@ -58,18 +57,7 @@ void mtk_vdec_mmio_snapshot(struct mtk_vcodec_dev *dev, const char *tag)
 			cnt++;
 		}
 	}
-	if (cnt < VDEC_MMIO_TRACE_REGS_MAX) {
-		snap->regs[cnt].off = 0x50ccU;
-		snap->regs[cnt].val = readl_relaxed(dev->dec_reg_base[VDEC_MISC] + 0xcc);
-		cnt++;
-	}
-	if (dev->dbg_larb1 && cnt < VDEC_MMIO_TRACE_REGS_MAX) {
-		snap->regs[cnt].off = 0x7000U;
-		snap->regs[cnt].val = readl_relaxed(dev->dbg_larb1 + 0x0);
-		cnt++;
-	}
-
-	for (off = 0; off < 0x1000 && cnt < VDEC_MMIO_TRACE_REGS_MAX; off += 4) {
+	for (off = 0x88; off < 0x400 && cnt < VDEC_MMIO_TRACE_REGS_MAX; off += 4) {
 		val = readl(dev->dec_reg_base[VDEC_VLD] + off);
 		if (val) {
 			snap->regs[cnt].off = off;
@@ -77,7 +65,7 @@ void mtk_vdec_mmio_snapshot(struct mtk_vcodec_dev *dev, const char *tag)
 			cnt++;
 		}
 	}
-	for (off = 0; off < 0x400 && cnt < VDEC_MMIO_TRACE_REGS_MAX; off += 4) {
+	for (off = 0; off < 0x1a0 && cnt < VDEC_MMIO_TRACE_REGS_MAX; off += 4) {
 		val = readl(dev->dec_reg_base[VDEC_MISC] + off);
 		if (val) {
 			snap->regs[cnt].off = 0x5000U + off;
@@ -150,8 +138,6 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 		misc04 = readl(dev->dec_reg_base[VDEC_MISC] + 0x04);
 		vld_e8 = readl(dev->dec_reg_base[VDEC_VLD] + 0xe8);
 		cnt = atomic_inc_return(&dev->unexpected_irq_cnt);
-		if (cnt == 1)
-			mtk_vdec_dump_hw_state(dev, "unexp_irq1");
 		pr_warn_ratelimited("mtk-vcodec-dec: unexpected IRQ #%d vdecsys[0]=0x%08x vdecsys[8]=0x%08x misc[0xa4]=0x%08x misc[0x04]=0x%08x vld[0xe8]=0x%08x\n",
 				    cnt, vdecsys0, vdecsys8, dec_done_status,
 				    misc04, vld_e8);

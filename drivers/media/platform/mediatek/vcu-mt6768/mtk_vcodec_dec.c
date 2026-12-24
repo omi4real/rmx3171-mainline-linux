@@ -93,10 +93,26 @@ static bool mtk_vdec_is_std_fourcc(u32 fourcc)
 	}
 }
 
+static bool mtk_vdec_is_hw_out_fourcc(u32 fourcc)
+{
+	switch (fourcc) {
+	case V4L2_PIX_FMT_H264:
+	case V4L2_PIX_FMT_HEVC:
+	case V4L2_PIX_FMT_VP9:
+	case V4L2_PIX_FMT_MPEG2:
+	case V4L2_PIX_FMT_MPEG4:
+	case V4L2_PIX_FMT_H263:
+	case V4L2_PIX_FMT_XVID:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 {
-	unsigned int i;
-	int nv12_idx = -1, mm21_idx = -1, first_cap_idx = -1;
+	unsigned int i, j, dst = 0;
+	int out_idx = -1, cap_idx = -1;
 
 	maybe_invalidate_fmt_cache();
 	if (mtk_video_formats[0].fourcc != 0)
@@ -109,41 +125,60 @@ static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 	}
 
 	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		if (mtk_video_formats[i].fourcc != 0) {
-			mtk_video_formats[i].fourcc =
-				mtk_vdec_norm_fourcc(mtk_video_formats[i].fourcc);
-			mtk_v4l2_debug(1, "fmt[%u] fourcc=0x%x type=%u planes=%u",
-				       i, mtk_video_formats[i].fourcc,
-				       mtk_video_formats[i].type,
-				       mtk_video_formats[i].num_planes);
-		}
-	}
-	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		if (mtk_video_formats[i].fourcc != 0 &&
-		    mtk_video_formats[i].type == MTK_FMT_DEC) {
-			default_out_fmt_idx = i;
-			break;
-		}
-	}
-	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		if (mtk_video_formats[i].fourcc == 0 ||
-		    mtk_video_formats[i].type != MTK_FMT_FRAME)
+		struct mtk_video_fmt fmt = mtk_video_formats[i];
+		bool dup = false;
+
+		if (fmt.fourcc == 0)
 			continue;
-		if (first_cap_idx < 0)
-			first_cap_idx = (int)i;
-		if (mtk_video_formats[i].fourcc == V4L2_PIX_FMT_NV12 &&
-		    nv12_idx < 0)
-			nv12_idx = (int)i;
-		if (mtk_video_formats[i].fourcc == V4L2_PIX_FMT_MM21 &&
-		    mm21_idx < 0)
-			mm21_idx = (int)i;
+		fmt.fourcc = mtk_vdec_norm_fourcc(fmt.fourcc);
+		if (fmt.type == MTK_FMT_DEC) {
+			if (!mtk_vdec_is_hw_out_fourcc(fmt.fourcc))
+				continue;
+		} else if (fmt.type == MTK_FMT_FRAME) {
+			if (fmt.fourcc != V4L2_PIX_FMT_MM21)
+				continue;
+			fmt.num_planes = 2;
+		} else {
+			continue;
+		}
+
+		for (j = 0; j < dst; j++) {
+			if (mtk_video_formats[j].fourcc == fmt.fourcc &&
+			    mtk_video_formats[j].type == fmt.type) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+
+		mtk_video_formats[dst] = fmt;
+		if (fmt.type == MTK_FMT_DEC && out_idx < 0)
+			out_idx = (int)dst;
+		else if (fmt.type == MTK_FMT_FRAME && cap_idx < 0)
+			cap_idx = (int)dst;
+		mtk_v4l2_debug(1, "fmt[%u] fourcc=0x%x type=%u planes=%u",
+			       dst, fmt.fourcc, fmt.type, fmt.num_planes);
+		dst++;
 	}
-	if (nv12_idx >= 0)
-		default_cap_fmt_idx = (unsigned int)nv12_idx;
-	else if (mm21_idx >= 0)
-		default_cap_fmt_idx = (unsigned int)mm21_idx;
-	else if (first_cap_idx >= 0)
-		default_cap_fmt_idx = (unsigned int)first_cap_idx;
+
+	if (cap_idx < 0 && dst < MTK_MAX_DEC_CODECS_SUPPORT) {
+		mtk_video_formats[dst].fourcc = V4L2_PIX_FMT_MM21;
+		mtk_video_formats[dst].type = MTK_FMT_FRAME;
+		mtk_video_formats[dst].num_planes = 2;
+		cap_idx = (int)dst;
+		dst++;
+	}
+
+	if (dst < MTK_MAX_DEC_CODECS_SUPPORT)
+		memset(&mtk_video_formats[dst], 0,
+		       (MTK_MAX_DEC_CODECS_SUPPORT - dst) *
+		       sizeof(mtk_video_formats[0]));
+
+	if (out_idx >= 0)
+		default_out_fmt_idx = (unsigned int)out_idx;
+	if (cap_idx >= 0)
+		default_cap_fmt_idx = (unsigned int)cap_idx;
 }
 
 static struct mtk_video_fmt *mtk_vdec_find_format(struct mtk_vcodec_ctx *ctx,
@@ -161,36 +196,19 @@ static struct mtk_video_fmt *mtk_vdec_find_format(struct mtk_vcodec_ctx *ctx,
 	return NULL;
 }
 
-static bool vdec_compat_nv12 = true;
-module_param(vdec_compat_nv12, bool, 0644);
-
 static struct mtk_video_fmt *mtk_find_fmt_by_pixel(unsigned int pixelformat)
 {
 	unsigned int k;
 
-	for (k = 0; k < ARRAY_SIZE(mtk_video_formats); k++) {
+	if (!pixelformat)
+		return &mtk_video_formats[default_cap_fmt_idx];
+
+	for (k = 0; k < ARRAY_SIZE(mtk_video_formats) &&
+	     mtk_video_formats[k].fourcc != 0; k++) {
 		if (mtk_video_formats[k].fourcc == pixelformat)
 			return &mtk_video_formats[k];
 	}
 	return &mtk_video_formats[default_cap_fmt_idx];
-}
-
-static struct mtk_video_fmt *mtk_vdec_resolve_cap_fmt(struct mtk_q_data *q_data,
-						      u32 pic_fourcc)
-{
-	struct mtk_video_fmt *pic_fmt = mtk_find_fmt_by_pixel(pic_fourcc);
-
-	if (vdec_compat_nv12 &&
-	    (pic_fourcc == v4l2_fourcc('M', '2', '1', 'S') ||
-	     pic_fourcc == V4L2_PIX_FMT_MM21)) {
-		if (q_data->fmt &&
-		    q_data->fmt->num_planes == pic_fmt->num_planes &&
-		    mtk_vdec_is_std_fourcc(q_data->fmt->fourcc))
-			return q_data->fmt;
-		if (pic_fourcc == v4l2_fourcc('M', '2', '1', 'S'))
-			return mtk_find_fmt_by_pixel(V4L2_PIX_FMT_NV12);
-	}
-	return pic_fmt;
 }
 
 static struct mtk_q_data *mtk_vdec_get_q_data(struct mtk_vcodec_ctx *ctx,
@@ -1264,8 +1282,7 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 	    ctx->state >= MTK_STATE_HEADER) {
-		q_data->fmt = mtk_vdec_resolve_cap_fmt(q_data,
-						       ctx->picinfo.fourcc);
+		q_data->fmt = mtk_find_fmt_by_pixel(ctx->picinfo.fourcc);
 		q_data->coded_width = ctx->picinfo.buf_w;
 		q_data->coded_height = ctx->picinfo.buf_h;
 		pix_mp->width = q_data->coded_width;
@@ -1283,7 +1300,7 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 					sz /= 2;
 			}
 			q_data->sizeimage[i] = sz;
-			q_data->bytesperline[i] = ctx->last_decoded_picinfo.buf_w;
+			q_data->bytesperline[i] = ctx->picinfo.buf_w;
 			pix_mp->plane_fmt[i].bytesperline = q_data->bytesperline[i];
 			pix_mp->plane_fmt[i].sizeimage = q_data->sizeimage[i];
 		}
@@ -1521,38 +1538,29 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
-	if (res_chg) {
-		struct vb2_v4l2_buffer *dst_vb;
-
-		mtk_vdec_queue_res_chg_event(ctx);
-		while ((dst_vb = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx))) {
-			for (i = 0; i < dst_vb->vb2_buf.num_planes; i++)
-				vb2_set_plane_payload(&dst_vb->vb2_buf, i, 0);
-			v4l2_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
-		}
+	if (vdec_if_get_param(ctx, GET_PARAM_PIC_INFO,
+			      &ctx->last_decoded_picinfo)) {
+		src_vb = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+		if (src_vb)
+			v4l2_m2m_buf_done(src_vb, VB2_BUF_STATE_ERROR);
+		mtk_vdec_queue_error_event(ctx);
+		return;
+	}
+	if (ctx->last_decoded_picinfo.fourcc != V4L2_PIX_FMT_MM21) {
+		mtk_v4l2_err("[%d] unsupported capture format %.4s (expected MM21)",
+			     ctx->id,
+			     (const char *)&ctx->last_decoded_picinfo.fourcc);
+		src_vb = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+		if (src_vb)
+			v4l2_m2m_buf_done(src_vb, VB2_BUF_STATE_ERROR);
+		mtk_vdec_queue_error_event(ctx);
+		return;
 	}
 
-	if (vdec_if_get_param(ctx, GET_PARAM_PIC_INFO,
-			      &ctx->last_decoded_picinfo))
-		return;
-
 	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
-	dst_q_data->fmt = mtk_vdec_resolve_cap_fmt(dst_q_data,
-						   ctx->last_decoded_picinfo.fourcc);
+	dst_q_data->fmt = mtk_find_fmt_by_pixel(ctx->last_decoded_picinfo.fourcc);
 	{
 		unsigned int num_planes = dst_q_data->fmt->num_planes;
-		u32 raw = ctx->last_decoded_picinfo.fourcc;
-		u32 mapped = dst_q_data->fmt->fourcc;
-
-		pr_info("mtk-vcodec-dec: header %ux%u (buf %ux%u) vpud=%.4s -> v4l2=%.4s planes=%u fb_sz=%u,%u\n",
-			ctx->last_decoded_picinfo.pic_w,
-			ctx->last_decoded_picinfo.pic_h,
-			ctx->last_decoded_picinfo.buf_w,
-			ctx->last_decoded_picinfo.buf_h,
-			(const char *)&raw, (const char *)&mapped,
-			num_planes,
-			ctx->last_decoded_picinfo.fb_sz[0],
-			ctx->last_decoded_picinfo.fb_sz[1]);
 
 		vdec_if_set_param(ctx, SET_PARAM_FB_NUM_PLANES, &num_planes);
 	}
@@ -1584,6 +1592,17 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 		ctx->is_hdr = color_desc.is_hdr;
 	}
 	ctx->state = MTK_STATE_HEADER;
+
+	if (res_chg) {
+		struct vb2_v4l2_buffer *dst_vb;
+
+		mtk_vdec_queue_res_chg_event(ctx);
+		while ((dst_vb = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx))) {
+			for (i = 0; i < dst_vb->vb2_buf.num_planes; i++)
+				vb2_set_plane_payload(&dst_vb->vb2_buf, i, 0);
+			v4l2_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
+		}
+	}
 }
 
 static void vb2ops_vdec_buf_finish(struct vb2_buffer *vb)

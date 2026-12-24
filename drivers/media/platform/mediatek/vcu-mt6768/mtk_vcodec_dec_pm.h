@@ -9,7 +9,5 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev);
 void mtk_vcodec_release_dec_pm(struct mtk_vcodec_dev *mtkdev);
 int mtk_vcodec_dec_clock_on(struct mtk_vcodec_pm *pm, int hw_id);
 void mtk_vcodec_dec_clock_off(struct mtk_vcodec_pm *pm, int hw_id);
-void mtk_vdec_apply_larb1_conf(struct mtk_vcodec_dev *dev);
-void mtk_vdec_dump_hw_state(struct mtk_vcodec_dev *dev, const char *tag);
 
 #endif /* _MTK_VCODEC_DEC_PM_H_ */

@@ -9,7 +9,6 @@
  */
 
 #include <linux/debugfs.h>
-#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -125,7 +124,7 @@ static int fops_vcodec_open(struct file *file)
 			ret = -EPERM;
 			goto err_fw;
 		}
-		dev->dec_capability = vcu_get_vdec_hw_capa(dev->vcu_plat_dev);
+		dev->dec_capability = VCODEC_CAPABILITY_4K_DISABLED;
 	}
 
 	list_add(&ctx->list, &dev->ctx_list);
@@ -212,7 +211,7 @@ static int mtk_vcodec_dec_suspend_notifier(struct notifier_block *nb,
 static void mtk_vdec_slice1_hwid_probe(struct mtk_vcodec_dev *dev)
 {
 	unsigned int vdecsys0 = 0, vdecsys8 = 0;
-	u32 vld0, vld84, vlde8, misc0, misc04, misc04_rb, misca4, misccc;
+	u32 vlde8, misc0, misca4, misccc;
 	int ret;
 
 	ret = mtk_vcodec_dec_clock_on(&dev->pm, MTK_VDEC_CORE);
@@ -222,33 +221,18 @@ static void mtk_vdec_slice1_hwid_probe(struct mtk_vcodec_dev *dev)
 		return;
 	}
 
-	mtk_vdec_dump_hw_state(dev, "probe_after_clkon");
-	if (dev->vdecsys) {
-		regmap_write(dev->vdecsys, 0x18, 1);
-		mtk_vdec_dump_hw_state(dev, "probe_dcm1");
-		regmap_write(dev->vdecsys, 0x18, 0);
-		mtk_vdec_dump_hw_state(dev, "probe_dcm0");
-	}
-
 	if (dev->vdecsys) {
 		regmap_read(dev->vdecsys, 0x0, &vdecsys0);
 		regmap_read(dev->vdecsys, 0x8, &vdecsys8);
 	}
-	vld0 = readl(dev->dec_reg_base[VDEC_VLD] + 0x0);
-	vld84 = readl(dev->dec_reg_base[VDEC_VLD] + 0x84);
 	vlde8 = readl(dev->dec_reg_base[VDEC_VLD] + 0xe8);
 	misc0 = readl(dev->dec_reg_base[VDEC_MISC] + 0x0);
-	misc04 = readl(dev->dec_reg_base[VDEC_MISC] + 0x04);
-	writel(0x10, dev->dec_reg_base[VDEC_MISC] + 0x04);
-	misc04_rb = readl(dev->dec_reg_base[VDEC_MISC] + 0x04);
-	writel(misc04, dev->dec_reg_base[VDEC_MISC] + 0x04);
 	misca4 = readl(dev->dec_reg_base[VDEC_MISC] + 0xA4);
 	misccc = readl(dev->dec_reg_base[VDEC_MISC] + 0xCC);
 
 	dev_info(&dev->plat_dev->dev,
-		 "VDEC HW probe OK: vdecsys[0]=0x%08x vdecsys[8]=0x%08x vld[0]=0x%08x vld[0x84]=0x%08x vld[0xe8]=0x%08x misc[0]=0x%08x misc[0x04]=0x%08x rb=0x%08x misc[0xa4]=0x%08x misc[0xcc]=0x%08x\n",
-		 vdecsys0, vdecsys8, vld0, vld84, vlde8,
-		 misc0, misc04, misc04_rb, misca4, misccc);
+		 "VDEC HW probe OK: vdecsys[0]=0x%08x vdecsys[8]=0x%08x vld[0xe8]=0x%08x misc[0]=0x%08x misc[0xa4]=0x%08x misc[0xcc]=0x%08x\n",
+		 vdecsys0, vdecsys8, vlde8, misc0, misca4, misccc);
 
 	mtk_vcodec_dec_clock_off(&dev->pm, MTK_VDEC_CORE);
 }
@@ -320,12 +304,6 @@ static int mtk_vcodec_dec_probe(struct platform_device *pdev)
 	mutex_init(&dev->dev_mutex);
 	mutex_init(&dev->mmio_trace_lock);
 	spin_lock_init(&dev->irqlock);
-
-	dev->dbg_larb1 = devm_ioremap(&pdev->dev, 0x16010000, 0x1000);
-	dev->dbg_spm = devm_ioremap(&pdev->dev, 0x10006000, 0x1000);
-	dev->dbg_infra = devm_ioremap(&pdev->dev, 0x10001000, 0x1000);
-	dev->dbg_smi = devm_ioremap(&pdev->dev, 0x14002000, 0x1000);
-	dev->dbg_mmsys = devm_ioremap(&pdev->dev, 0x14000000, 0x1000);
 
 	/* Slice 1 HW-ID smoke check, immediately releasing PD back to off-0 */
 	mtk_vdec_slice1_hwid_probe(dev);
