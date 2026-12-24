@@ -46,12 +46,31 @@ struct mtk_video_dec_buf {
 	struct vdec_fb frame_buffer;
 	struct dma_buf *plane_dmabuf[VIDEO_MAX_PLANES];
 	struct dma_buf *reg_dmabuf[VIDEO_MAX_PLANES];
+	struct dma_buf *vpud_dmabuf;
+	dma_addr_t vpud_iova;
+	size_t vpud_size;
+	size_t vpud_y_sz;
+	void *vpud_va;
+	bool staging_copy;
 	int flags;
 	int general_user_fd;
 };
 
 extern const struct v4l2_ioctl_ops mtk_vdec_ioctl_ops;
 extern const struct v4l2_m2m_ops mtk_vdec_m2m_ops;
+extern const struct vb2_mem_ops mtk_vdec_cap_memops;
+
+struct dma_buf *mtk_vdec_cap_export_vpud_dmabuf(struct vb2_buffer *vb,
+						size_t y_sz, size_t need_sz,
+						dma_addr_t *iova,
+						size_t *out_size);
+struct dma_buf *mtk_vdec_cap_alloc_staging_dmabuf(struct device *dev,
+						  size_t need_sz,
+						  dma_addr_t *iova,
+						  size_t *out_size,
+						  void **out_vaddr);
+int mtk_vdec_ensure_vpud_buf(struct mtk_vcodec_ctx *ctx,
+			     struct mtk_video_dec_buf *buf);
 
 void mtk_vdec_unlock(struct mtk_vcodec_ctx *ctx, u32 hw_id);
 int mtk_vdec_lock(struct mtk_vcodec_ctx *ctx, u32 hw_id);

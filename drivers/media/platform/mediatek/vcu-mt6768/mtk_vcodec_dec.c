@@ -243,6 +243,24 @@ static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_ctx *ctx,
 
 	mutex_lock(&ctx->buf_lock);
 	if (dstbuf->used) {
+		if (dstbuf->staging_copy && dstbuf->vpud_va) {
+			void *y_va = vb2_plane_vaddr(&dstbuf->vb.vb2_buf, 0);
+			void *c_va = (num_planes > 1) ?
+				vb2_plane_vaddr(&dstbuf->vb.vb2_buf, 1) : NULL;
+			size_t y_sz = ctx->picinfo.fb_sz[0];
+			size_t c_sz = ctx->picinfo.fb_sz[1];
+
+			if (y_va && y_sz &&
+			    y_sz <= dstbuf->vb.vb2_buf.planes[0].length &&
+			    y_sz <= dstbuf->vpud_size)
+				memcpy(y_va, dstbuf->vpud_va, y_sz);
+			if (c_va && c_sz &&
+			    c_sz <= dstbuf->vb.vb2_buf.planes[1].length &&
+			    dstbuf->vpud_y_sz + c_sz <= dstbuf->vpud_size)
+				memcpy(c_va,
+				       (u8 *)dstbuf->vpud_va + dstbuf->vpud_y_sz,
+				       c_sz);
+		}
 		for (i = 0; i < num_planes; i++)
 			vb2_set_plane_payload(&dstbuf->vb.vb2_buf, i,
 					      ctx->picinfo.fb_sz[i]);
@@ -516,18 +534,32 @@ static void mtk_vdec_worker(struct work_struct *work)
 		dst_buf = &dst_vb2_v4l2->vb2_buf;
 		dst_buf_info = container_of(dst_vb2_v4l2,
 					    struct mtk_video_dec_buf, vb);
+		if (mtk_vdec_ensure_vpud_buf(ctx, dst_buf_info)) {
+			mtk_v4l2_err("[%d] dst_buf %u vpud backing failed",
+				     ctx->id, dst_buf->index);
+			goto out_finish;
+		}
 		pfb = &dst_buf_info->frame_buffer;
-		num_planes = dst_vb2_v4l2->vb2_buf.num_planes;
+		num_planes = min_t(unsigned int,
+				   dst_vb2_v4l2->vb2_buf.num_planes,
+				   VIDEO_MAX_PLANES);
 		pfb->num_planes = num_planes;
 		pfb->index = dst_buf->index;
-		for (i = 0; i < num_planes; i++) {
+		pfb->fb_base[0].va = dst_buf_info->staging_copy ?
+				     dst_buf_info->vpud_va :
+				     vb2_plane_vaddr(dst_buf, 0);
+		pfb->fb_base[0].dma_addr = dst_buf_info->vpud_iova;
+		pfb->fb_base[0].size = dst_buf_info->vpud_size;
+		pfb->fb_base[0].length = dst_buf_info->vpud_size;
+		pfb->fb_base[0].dmabuf = dst_buf_info->vpud_dmabuf;
+		pfb->fb_base[0].buf_fd = -1;
+		for (i = 1; i < num_planes; i++) {
 			pfb->fb_base[i].va = vb2_plane_vaddr(dst_buf, i);
 			pfb->fb_base[i].dma_addr =
-				vb2_dma_contig_plane_dma_addr(dst_buf, i);
+				dst_buf_info->vpud_iova + dst_buf_info->vpud_y_sz;
 			pfb->fb_base[i].size = ctx->picinfo.fb_sz[i];
 			pfb->fb_base[i].length = dst_buf->planes[i].length;
-			pfb->fb_base[i].dmabuf = dst_buf->planes[i].dbuf ?:
-						 dst_buf_info->plane_dmabuf[i];
+			pfb->fb_base[i].dmabuf = NULL;
 			pfb->fb_base[i].buf_fd = -1;
 		}
 		pfb->status = 0;
@@ -1210,7 +1242,16 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 		fsize->reserved[0] = mtk_vdec_framesizes[i].profile;
 		fsize->reserved[1] = mtk_vdec_framesizes[i].level;
 		fsize->stepwise = mtk_vdec_framesizes[i].stepwise;
-		if (!(ctx->dev->dec_capability & VCODEC_CAPABILITY_4K_DISABLED)) {
+		fsize->stepwise.step_width = 1;
+		fsize->stepwise.step_height = 1;
+		if (ctx->dev->dec_capability & VCODEC_CAPABILITY_4K_DISABLED) {
+			fsize->stepwise.max_width = fsize->stepwise.max_width ?
+				min_t(u32, fsize->stepwise.max_width,
+				      MTK_VDEC_MAX_W) : MTK_VDEC_MAX_W;
+			fsize->stepwise.max_height = fsize->stepwise.max_height ?
+				min_t(u32, fsize->stepwise.max_height,
+				      MTK_VDEC_MAX_H) : MTK_VDEC_MAX_H;
+		} else {
 			fsize->stepwise.max_width = VCODEC_DEC_4K_CODED_WIDTH;
 			fsize->stepwise.max_height = VCODEC_DEC_4K_CODED_HEIGHT;
 		}
@@ -1349,8 +1390,84 @@ static int vb2ops_vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	return 0;
 }
 
+static void mtk_vdec_release_vpud_buf(struct mtk_video_dec_buf *buf)
+{
+	if (buf->vpud_dmabuf) {
+		mtk_vcu_ion_unregister_dmabuf(buf->vpud_dmabuf);
+		dma_buf_put(buf->vpud_dmabuf);
+	}
+	buf->vpud_dmabuf = NULL;
+	buf->vpud_iova = 0;
+	buf->vpud_size = 0;
+	buf->vpud_y_sz = 0;
+	buf->vpud_va = NULL;
+	buf->staging_copy = false;
+}
+
+int mtk_vdec_ensure_vpud_buf(struct mtk_vcodec_ctx *ctx,
+			     struct mtk_video_dec_buf *buf)
+{
+	struct vb2_buffer *vb = &buf->vb.vb2_buf;
+	struct dma_buf *dbuf = NULL;
+	dma_addr_t iova = 0;
+	size_t y_sz, c_sz, need_sz, total_sz = 0;
+	void *va = NULL;
+	bool staging = false;
+
+	y_sz = ctx->picinfo.fb_sz[0] ?: vb->planes[0].length;
+	c_sz = ctx->picinfo.fb_sz[1] ?:
+	       (vb->num_planes > 1 ? vb->planes[1].length : 0);
+	need_sz = y_sz + c_sz;
+	if (!y_sz || need_sz < y_sz)
+		return -EINVAL;
+
+	if (buf->vpud_dmabuf && buf->vpud_y_sz == y_sz &&
+	    buf->vpud_size >= need_sz)
+		return 0;
+
+	mtk_vdec_release_vpud_buf(buf);
+
+	dbuf = mtk_vdec_cap_export_vpud_dmabuf(vb, y_sz, need_sz,
+					       &iova, &total_sz);
+	if (!dbuf && vb->memory == VB2_MEMORY_DMABUF && vb->num_planes == 2 &&
+	    vb->planes[0].dbuf && vb->planes[0].dbuf_mapped &&
+	    vb->planes[1].dbuf_mapped && vb->planes[0].dbuf->size >= need_sz) {
+		dma_addr_t y_dma = vb2_dma_contig_plane_dma_addr(vb, 0);
+		dma_addr_t c_dma = vb2_dma_contig_plane_dma_addr(vb, 1);
+
+		if (c_dma == y_dma + y_sz) {
+			get_dma_buf(vb->planes[0].dbuf);
+			dbuf = vb->planes[0].dbuf;
+			iova = y_dma;
+			total_sz = dbuf->size;
+		}
+	}
+	if (!dbuf) {
+		dbuf = mtk_vdec_cap_alloc_staging_dmabuf(
+			&ctx->dev->plat_dev->dev, need_sz,
+			&iova, &total_sz, &va);
+		if (!dbuf)
+			return -ENOMEM;
+		staging = true;
+	}
+
+	if (mtk_vcu_ion_register_dmabuf(dbuf, iova, total_sz)) {
+		dma_buf_put(dbuf);
+		return -ENOMEM;
+	}
+
+	buf->vpud_dmabuf = dbuf;
+	buf->vpud_iova = iova;
+	buf->vpud_size = total_sz;
+	buf->vpud_y_sz = y_sz;
+	buf->vpud_va = va;
+	buf->staging_copy = staging;
+	return 0;
+}
+
 static int vb2ops_vdec_buf_init(struct vb2_buffer *vb)
 {
+	struct mtk_vcodec_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vb2_v4l2 = to_vb2_v4l2_buffer(vb);
 	struct mtk_video_dec_buf *buf =
 		container_of(vb2_v4l2, struct mtk_video_dec_buf, vb);
@@ -1361,8 +1478,14 @@ static int vb2ops_vdec_buf_init(struct vb2_buffer *vb)
 			buf->ready_to_display = false;
 			buf->queued_in_v4l2 = false;
 		}
-		for (i = 0; i < VIDEO_MAX_PLANES; i++)
+		for (i = 0; i < VIDEO_MAX_PLANES; i++) {
 			buf->frame_buffer.fb_base[i].buf_fd = -1;
+			buf->plane_dmabuf[i] = NULL;
+			buf->reg_dmabuf[i] = NULL;
+		}
+		if (vb->memory == VB2_MEMORY_MMAP)
+			return mtk_vdec_ensure_vpud_buf(ctx, buf);
+		return 0;
 	}
 
 	/*
@@ -1402,6 +1525,7 @@ static void vb2ops_vdec_buf_cleanup(struct vb2_buffer *vb)
 		container_of(vb2_v4l2, struct mtk_video_dec_buf, vb);
 	unsigned int i;
 
+	mtk_vdec_release_vpud_buf(buf);
 	for (i = 0; i < VIDEO_MAX_PLANES; i++) {
 		if (buf->reg_dmabuf[i]) {
 			mtk_vcu_ion_unregister_dmabuf(buf->reg_dmabuf[i]);
@@ -1648,19 +1772,52 @@ static void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 {
 	struct mtk_vcodec_ctx *ctx = vb2_get_drv_priv(q);
 	struct vb2_v4l2_buffer *src_vb, *dst_vb;
-	unsigned int i;
+	struct mtk_video_dec_buf *buf_info;
+	struct vb2_buffer *vb;
+	bool need_flush;
+	unsigned int i, j, num_bufs;
+
+	/*
+	 * Transition to FLUSH and wake fm_wq before taking worker_lock so an
+	 * active GET_FRAME_BUFFER (0xC001) wait inside vpud unwinds promptly.
+	 */
+	need_flush = (ctx->state >= MTK_STATE_HEADER &&
+		      ctx->state != MTK_STATE_ABORT);
+	if (need_flush) {
+		ctx->state = MTK_STATE_FLUSH;
+		if (ctx->input_driven)
+			wake_up(&ctx->fm_wq);
+	}
+
+	mutex_lock(&ctx->worker_lock);
+	num_bufs = vb2_get_num_buffers(q);
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-		if (ctx->state >= MTK_STATE_HEADER)
+		if (need_flush)
 			mtk_vdec_flush_decoder(ctx);
 		while ((src_vb = v4l2_m2m_src_buf_remove(ctx->m2m_ctx))) {
+			buf_info = container_of(src_vb,
+						struct mtk_video_dec_buf, vb);
+			buf_info->used = false;
+			buf_info->lastframe = NON_EOS;
 			if (src_vb != &ctx->dec_flush_buf->vb)
 				v4l2_m2m_buf_done(src_vb, VB2_BUF_STATE_ERROR);
 		}
+		for (i = 0; i < num_bufs; i++) {
+			vb = vb2_get_buffer(q, i);
+			if (!vb || vb->state != VB2_BUF_STATE_ACTIVE)
+				continue;
+			buf_info = container_of(to_vb2_v4l2_buffer(vb),
+						struct mtk_video_dec_buf, vb);
+			buf_info->used = false;
+			buf_info->lastframe = NON_EOS;
+			vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+		}
+		mutex_unlock(&ctx->worker_lock);
 		return;
 	}
 
-	if (ctx->state >= MTK_STATE_HEADER) {
+	if (need_flush) {
 		ctx->picinfo = ctx->last_decoded_picinfo;
 		ctx->dpb_size = ctx->last_dpb_size;
 		ctx->is_hdr = ctx->last_is_hdr;
@@ -1668,10 +1825,34 @@ static void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 	}
 
 	while ((dst_vb = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx))) {
-		for (i = 0; i < dst_vb->vb2_buf.num_planes; i++)
-			vb2_set_plane_payload(&dst_vb->vb2_buf, i, 0);
+		buf_info = container_of(dst_vb, struct mtk_video_dec_buf, vb);
+		mutex_lock(&ctx->buf_lock);
+		buf_info->used = false;
+		buf_info->ready_to_display = false;
+		buf_info->queued_in_vb2 = false;
+		buf_info->queued_in_v4l2 = false;
+		mutex_unlock(&ctx->buf_lock);
+		for (j = 0; j < dst_vb->vb2_buf.num_planes; j++)
+			vb2_set_plane_payload(&dst_vb->vb2_buf, j, 0);
 		v4l2_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
 	}
+	for (i = 0; i < num_bufs; i++) {
+		vb = vb2_get_buffer(q, i);
+		if (!vb || vb->state != VB2_BUF_STATE_ACTIVE)
+			continue;
+		buf_info = container_of(to_vb2_v4l2_buffer(vb),
+					struct mtk_video_dec_buf, vb);
+		mutex_lock(&ctx->buf_lock);
+		buf_info->used = false;
+		buf_info->ready_to_display = false;
+		buf_info->queued_in_vb2 = false;
+		buf_info->queued_in_v4l2 = false;
+		mutex_unlock(&ctx->buf_lock);
+		for (j = 0; j < vb->num_planes; j++)
+			vb2_set_plane_payload(vb, j, 0);
+		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+	}
+	mutex_unlock(&ctx->worker_lock);
 }
 
 static void m2mops_vdec_device_run(void *priv)
@@ -1811,7 +1992,7 @@ int mtk_vcodec_dec_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->drv_priv = ctx;
 	dst_vq->buf_struct_size = sizeof(struct mtk_video_dec_buf);
 	dst_vq->ops = &mtk_vdec_vb2_ops;
-	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	dst_vq->mem_ops = &mtk_vdec_cap_memops;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &ctx->dev->dev_mutex;
 	dst_vq->dev = &ctx->dev->plat_dev->dev;

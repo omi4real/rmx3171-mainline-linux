@@ -169,15 +169,16 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
 			if (pfb) {
 				vsi->dec.index = pfb->index;
 				for (i = 0; i < pfb->num_planes; i++) {
-					int fd;
+					int fd = -1;
 
 					vsi->dec.fb_dma[i] =
 						(u64)pfb->fb_base[i].dma_addr;
 					/* Runs inside vpud's own syscall context */
-					fd = vcu_install_fd_in_vpud(
-						pfb->fb_base[i].dmabuf,
-						pfb->fb_base[i].dma_addr,
-						pfb->fb_base[i].length);
+					if (pfb->fb_base[i].dmabuf)
+						fd = vcu_install_fd_in_vpud(
+							pfb->fb_base[i].dmabuf,
+							pfb->fb_base[i].dma_addr,
+							pfb->fb_base[i].length);
 					vsi->dec.fb_fd[i] = (fd >= 0) ? (u64)fd : 0;
 					pfb->fb_base[i].buf_fd = fd;
 				}

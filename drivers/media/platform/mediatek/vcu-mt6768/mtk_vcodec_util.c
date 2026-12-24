@@ -65,18 +65,31 @@ struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx)
 
 	dst_buf = &dst_vb2_v4l2->vb2_buf;
 	dst_buf_info = container_of(dst_vb2_v4l2, struct mtk_video_dec_buf, vb);
+	if (mtk_vdec_ensure_vpud_buf(ctx, dst_buf_info)) {
+		mtk_v4l2_err("[%d] dst_buf %u vpud backing failed",
+			     ctx->id, dst_buf->index);
+		return NULL;
+	}
 	pfb = &dst_buf_info->frame_buffer;
-	pfb->num_planes = dst_vb2_v4l2->vb2_buf.num_planes;
+	pfb->num_planes = min_t(unsigned int, dst_vb2_v4l2->vb2_buf.num_planes,
+				VIDEO_MAX_PLANES);
 	pfb->index = dst_buf->index;
 
-	for (i = 0; i < pfb->num_planes; i++) {
+	pfb->fb_base[0].va = dst_buf_info->staging_copy ?
+			     dst_buf_info->vpud_va :
+			     vb2_plane_vaddr(dst_buf, 0);
+	pfb->fb_base[0].dma_addr = dst_buf_info->vpud_iova;
+	pfb->fb_base[0].size = dst_buf_info->vpud_size;
+	pfb->fb_base[0].length = dst_buf_info->vpud_size;
+	pfb->fb_base[0].dmabuf = dst_buf_info->vpud_dmabuf;
+	pfb->fb_base[0].buf_fd = -1;
+	for (i = 1; i < pfb->num_planes; i++) {
 		pfb->fb_base[i].va = vb2_plane_vaddr(dst_buf, i);
 		pfb->fb_base[i].dma_addr =
-			vb2_dma_contig_plane_dma_addr(dst_buf, i);
+			dst_buf_info->vpud_iova + dst_buf_info->vpud_y_sz;
 		pfb->fb_base[i].size = ctx->picinfo.fb_sz[i];
 		pfb->fb_base[i].length = dst_buf->planes[i].length;
-		pfb->fb_base[i].dmabuf = dst_buf->planes[i].dbuf ?:
-					 dst_buf_info->plane_dmabuf[i];
+		pfb->fb_base[i].dmabuf = NULL;
 		pfb->fb_base[i].buf_fd = -1;
 	}
 	pfb->status = 0;
