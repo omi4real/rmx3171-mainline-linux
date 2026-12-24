@@ -54,9 +54,16 @@ static void get_crop_info(struct vdec_inst *inst, struct v4l2_rect *r)
 
 static void get_dpb_size(struct vdec_inst *inst, unsigned int *dpb_sz)
 {
+	unsigned int sz;
+
 	if (!inst || !inst->vsi)
 		return;
-	*dpb_sz = inst->vsi->dec.dpb_sz + 1U;
+	sz = inst->vsi->dec.dpb_sz + 1U;
+	if (inst->vcu.id == IPI_VDEC_VP9 && sz < 9U)
+		sz = 9U;
+	else if (sz < 4U)
+		sz = 4U;
+	*dpb_sz = sz;
 }
 
 static int vdec_init(struct mtk_vcodec_ctx *ctx, unsigned long *h_vdec)

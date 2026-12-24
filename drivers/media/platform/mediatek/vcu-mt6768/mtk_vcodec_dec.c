@@ -273,6 +273,7 @@ static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_ctx *ctx,
 			dstbuf->vb.vb2_buf.timestamp =
 				disp_frame_buffer->timestamp;
 
+		dstbuf->vb.field = V4L2_FIELD_NONE;
 		v4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);
 		ctx->decoded_frame_cnt++;
 	}
@@ -444,7 +445,6 @@ int mtk_vdec_put_fb(struct mtk_vcodec_ctx *ctx, int type)
 	struct mtk_video_dec_buf *dst_buf_info, *src_buf_info;
 	struct vb2_v4l2_buffer *dst_vb2_v4l2, *src_vb2_v4l2;
 	struct vb2_buffer *src_buf, *dst_buf;
-	struct vdec_fb *pfb;
 	unsigned int i;
 	int ret = 0;
 
@@ -482,9 +482,9 @@ int mtk_vdec_put_fb(struct mtk_vcodec_ctx *ctx, int type)
 			dst_buf_info = container_of(dst_vb2_v4l2,
 						    struct mtk_video_dec_buf, vb);
 			dst_buf_info->used = false;
+			dst_vb2_v4l2->field = V4L2_FIELD_NONE;
 			dst_vb2_v4l2->flags |= V4L2_BUF_FLAG_LAST;
-			pfb = &dst_buf_info->frame_buffer;
-			for (i = 0; i < pfb->num_planes; i++)
+			for (i = 0; i < dst_buf->num_planes; i++)
 				vb2_set_plane_payload(dst_buf, i, 0);
 			v4l2_m2m_buf_done(&dst_buf_info->vb, VB2_BUF_STATE_DONE);
 		}
@@ -914,9 +914,6 @@ static int vidioc_vdec_dqbuf(struct file *file, void *priv,
 			     struct v4l2_buffer *buf)
 {
 	struct mtk_vcodec_ctx *ctx = file_to_ctx(file);
-	struct vb2_queue *vq;
-	struct vb2_buffer *vb;
-	struct mtk_video_dec_buf *mtkbuf;
 	int ret;
 
 	if (ctx->state == MTK_STATE_ABORT)
@@ -927,19 +924,8 @@ static int vidioc_vdec_dqbuf(struct file *file, void *priv,
 		return ret;
 
 	buf->reserved = ctx->errormap_info[buf->index % VB2_MAX_FRAME];
-	if (buf->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		vq = v4l2_m2m_get_vq(ctx->m2m_ctx, buf->type);
-		vb = vb2_get_buffer(vq, buf->index);
-		if (!vb)
-			return -EINVAL;
-		mtkbuf = container_of(to_vb2_v4l2_buffer(vb),
-				      struct mtk_video_dec_buf, vb);
-		if (mtkbuf->flags & CROP_CHANGED)
-			buf->flags |= V4L2_BUF_FLAG_CROP_CHANGED;
-		if (mtkbuf->flags & REF_FREED)
-			buf->flags |= V4L2_BUF_FLAG_REF_FREED;
+	if (buf->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		buf->reserved2 = 0;
-	}
 	return 0;
 }
 
@@ -1288,7 +1274,8 @@ static int vidioc_enum_fmt(struct mtk_vcodec_ctx *ctx, struct v4l2_fmtdesc *f,
 
 	/* Fixed stock bug: compressed flag belongs on DEC (OUTPUT) formats */
 	if (mtk_video_formats[i].type == MTK_FMT_DEC)
-		f->flags |= V4L2_FMT_FLAG_COMPRESSED;
+		f->flags |= V4L2_FMT_FLAG_COMPRESSED |
+			    V4L2_FMT_FLAG_DYN_RESOLUTION;
 	return 0;
 }
 
@@ -1545,6 +1532,8 @@ static int vb2ops_vdec_buf_prepare(struct vb2_buffer *vb)
 		container_of(to_vb2_v4l2_buffer(vb), struct mtk_video_dec_buf, vb);
 	struct mtk_q_data *q_data = mtk_vdec_get_q_data(ctx, vb->vb2_queue->type);
 	unsigned int i;
+
+	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
 
 	for (i = 0; i < q_data->fmt->num_planes; i++) {
 		if (vb2_plane_size(vb, i) < q_data->sizeimage[i])
