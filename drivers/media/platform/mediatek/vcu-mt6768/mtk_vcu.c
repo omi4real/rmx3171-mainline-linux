@@ -518,9 +518,10 @@ static int mtk_vcu_open(struct inode *inode, struct file *file)
 
 	mutex_lock(&vcu->vpud_file_mutex);
 	if (strcmp(current->comm, "vpud") == 0) {
+		if (vcu->open_cnt == 0 || vcu->vcud_files != current->files)
+			vcu->vpud_gen++;
 		vcu->vcud_task = current;
 		vcu->vcud_files = current->files;
-		vcu->vpud_gen++;
 	}
 	vcu->open_cnt++;
 	vcu->abort = false;

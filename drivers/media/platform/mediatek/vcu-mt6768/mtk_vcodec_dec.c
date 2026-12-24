@@ -1220,7 +1220,7 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 	if (fsize->index != 0)
 		return -EINVAL;
 
-	maybe_invalidate_fmt_cache();
+	get_supported_format(ctx);
 	if (mtk_vdec_framesizes[0].fourcc == 0) {
 		if (vdec_if_get_param(ctx, GET_PARAM_CAPABILITY_FRAME_SIZES,
 				      &mtk_vdec_framesizes))
