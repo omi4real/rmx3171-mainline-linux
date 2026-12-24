@@ -979,13 +979,13 @@ static int vidioc_try_fmt(struct v4l2_format *f, struct mtk_video_fmt *fmt)
 		tmp_h = pix_fmt_mp->height;
 		v4l_bound_align_image(&pix_fmt_mp->width, MTK_VDEC_MIN_W,
 				      MTK_VDEC_MAX_W, 6, &pix_fmt_mp->height,
-				      MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 6, 9);
+				      MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 5, 9);
 		if (pix_fmt_mp->width < tmp_w &&
 		    pix_fmt_mp->width + 64 <= MTK_VDEC_MAX_W)
 			pix_fmt_mp->width += 64;
 		if (pix_fmt_mp->height < tmp_h &&
-		    pix_fmt_mp->height + 64 <= MTK_VDEC_MAX_H)
-			pix_fmt_mp->height += 64;
+		    pix_fmt_mp->height + 32 <= MTK_VDEC_MAX_H)
+			pix_fmt_mp->height += 32;
 
 		pix_fmt_mp->num_planes = min_t(unsigned int, fmt->num_planes, 2);
 		pix_fmt_mp->plane_fmt[0].sizeimage =
@@ -1899,6 +1899,13 @@ int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_ctx *ctx)
 				 0, 32, 1, 1);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+
+	ctrl = v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
+				      V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+				      V4L2_MPEG_VIDEO_VP9_PROFILE_0, 0,
+				      V4L2_MPEG_VIDEO_VP9_PROFILE_0);
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	if (ctx->ctrl_hdl.error)
 		return ctx->ctrl_hdl.error;

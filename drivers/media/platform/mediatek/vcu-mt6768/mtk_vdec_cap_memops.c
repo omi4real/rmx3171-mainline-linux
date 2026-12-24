@@ -516,6 +516,20 @@ static struct dma_buf *mtk_vdec_cap_get_dmabuf(struct vb2_buffer *vb,
 	if (mtk_vdec_backing_get_sgt(buf->backing))
 		return NULL;
 
+	if (buf->offset == 0 && buf->backing->total_size >= buf->size) {
+		exp_info.ops = &mtk_vdec_backing_dmabuf_ops;
+		exp_info.size = buf->backing->total_size;
+		exp_info.flags = flags;
+		exp_info.priv = buf->backing;
+
+		dbuf = dma_buf_export(&exp_info);
+		if (IS_ERR(dbuf))
+			return NULL;
+
+		refcount_inc(&buf->backing->refcount);
+		return dbuf;
+	}
+
 	exp_info.ops = &mtk_vdec_slice_dmabuf_ops;
 	exp_info.size = buf->size;
 	exp_info.flags = flags;

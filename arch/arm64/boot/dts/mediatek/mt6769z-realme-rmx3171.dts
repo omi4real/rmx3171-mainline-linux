@@ -579,6 +579,9 @@
 	/* TODO: Re-enable MM OPP / vcore scaling once DVFSRC TF-A support lands */
 	/delete-property/ operating-points-v2;
 	/delete-property/ vcore-supply;
+	/* vcore is already at 800 mV (opp-457000000); switch mm_sel from 273 MHz to 457 MHz mmpll */
+	assigned-clocks = <&topckgen CLK_TOP_MM_SEL>;
+	assigned-clock-parents = <&apmixedsys CLK_APMIXED_MMPLL>;
 };
 
 &ovl0 {
