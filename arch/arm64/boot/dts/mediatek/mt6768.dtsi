@@ -1680,6 +1680,34 @@
 			status = "disabled";
 		};
 
+		mdcldma: mdcldma@10014000 {
+			compatible = "mediatek,mt6768-mdcldma", "mediatek,mdcldma";
+			reg = <0 0x10014000 0 0x1000>,
+			      <0 0x1021b000 0 0x1000>,
+			      <0 0x10209000 0 0x1000>,
+			      <0 0x1020a000 0 0x1000>;
+			reg-names = "cldma-ao", "cldma-pd", "ap-ccif0", "md-ccif0";
+			interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 164 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 165 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 75 IRQ_TYPE_EDGE_FALLING>;
+			interrupt-names = "cldma", "ap-ccif0", "md-wdt", "md-eint";
+			power-domains = <&spm MT6768_POWER_DOMAIN_MD1>;
+			clocks = <&infracfg_ao CLK_INFRA_CLDMA_BCLK>,
+				 <&infracfg_ao CLK_INFRA_CCIF_AP>,
+				 <&infracfg_ao CLK_INFRA_CCIF_MD>,
+				 <&infracfg_ao CLK_INFRA_CCIF1_AP>,
+				 <&infracfg_ao CLK_INFRA_CCIF1_MD>,
+				 <&infracfg_ao CLK_INFRA_CCIF2_AP>,
+				 <&infracfg_ao CLK_INFRA_CCIF2_MD>;
+			clock-names = "cldma-bclk", "ccif-ap", "ccif-md",
+				      "ccif1-ap", "ccif1-md", "ccif2-ap", "ccif2-md";
+			resets = <&infracfg_ao MT6768_INFRA_RST2_CLDMA_AO_SWRST>,
+				 <&infracfg_ao MT6768_INFRA_RST3_CLDMA_PD_SWRST>;
+			reset-names = "cldma-ao", "cldma-pd";
+			status = "disabled";
+		};
+
 		systimer: timer@10017000 {
 			compatible = "mediatek,mt6768-timer", "mediatek,mt6765-timer";
 			reg = <0 0x10017000 0 0x1000>;

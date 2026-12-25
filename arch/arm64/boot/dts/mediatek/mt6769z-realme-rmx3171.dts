@@ -120,7 +120,7 @@
 		};
 
 		/* 1.44 MiB modem non-cacheable shared memory (mblock-18-md_smem_ncache) */
-		md-smem-ncache@72000000 {
+		md_smem_ncache: md-smem-ncache@72000000 {
 			reg = <0 0x72000000 0 0x170000>;
 			no-map;
 		};
@@ -132,7 +132,7 @@
 		};
 
 		/* 22 MiB modem/CCCI shared memory */
-		ccci@78000000 {
+		ccci_smem: ccci@78000000 {
 			reg = <0 0x78000000 0 0x1600000>;
 			no-map;
 		};
@@ -175,7 +175,7 @@
 		};
 
 		/* 64 KiB modem CCCI tag info memory (mblock-16-ccci_tag_mem) */
-		ccci-tag-mem@9fff0000 {
+		ccci_tag_mem: ccci-tag-mem@9fff0000 {
 			reg = <0 0x9fff0000 0 0x10000>;
 			no-map;
 		};
@@ -184,7 +184,7 @@
 		 * 256 MiB modem MD1 firmware & EMI-MPU protected DRAM (mblock-17-ccci).
 		 * Stock LK preloads md1img here and locks subregions via hardware EMI MPU.
 		 */
-		ccci-md1@ae000000 {
+		ccci_md1: ccci-md1@ae000000 {
 			reg = <0 0xae000000 0 0x10000000>;
 			no-map;
 		};
@@ -1425,4 +1425,10 @@
 
 &jpgenc {
 	status = "disabled";
+};
+
+&mdcldma {
+	memory-region = <&ccci_tag_mem>, <&md_smem_ncache>, <&ccci_smem>, <&ccci_md1>;
+	memory-region-names = "ccci-tag-mem", "md-smem-ncache", "ccci-smem", "ccci-md1";
+	status = "okay";
 };

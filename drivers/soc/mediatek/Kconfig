@@ -89,4 +89,13 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config MTK_RMX3171_MD1_PROBE
+	tristate "RMX3171 MT6768 MD1 opt-in read-only probe"
+	depends on ARCH_MEDIATEK && OF && ARM64
+	default n
+	help
+	  Build a manual-load diagnostic module for inspecting the LK CCCI
+	  tag memory, probing read-only TF-A SiP SMCs, and toggling the MD1
+	  power domain on Realme Narzo 30A (RMX3171).
+
 endmenu
