@@ -275,14 +275,14 @@
 		};
 
 		battery-thermal {
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <5000>;
 			polling-delay = <5000>;
 			thermal-sensors = <&battery_thermistor>;
 
 			trips {
 				/* Throttle charger first so normal charging warmth does not starve CPU/GPU */
 				battery_chg_throttle: trip-chg-throttle {
-					temperature = <42000>;
+					temperature = <43000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -685,6 +685,8 @@
 			label = "USB-C";
 			data-role = "device";
 			power-role = "sink";
+			self-powered;
+			charging-adapter-pdp-milliwatt = <18000>;
 
 			capabilities {
 				/* Safe 5V boot default until bq25890 software JEITA enables 9V */

@@ -136,6 +136,8 @@
 #define MT6358_FG_MONITOR_DELAY_MS		(10 * MSEC_PER_SEC)
 /* Maximum allowed divergence (%) before recalibrating saved SOC from boot OCV */
 #define MT6358_SAVED_SOC_MAX_DIFF		15
+/* Below or at this boot OCV SOC (%), reject stale saved SOC (steep UVLO knee) */
+#define MT6358_LOW_OCV_SOC_THRESHOLD		5
 
 struct mt6358_gauge {
 	struct device *dev;
@@ -852,11 +854,18 @@ static int mt6358_gauge_psy_init(struct power_supply *psy)
 	}
 
 	saved_soc = mt6358_fg_read_saved_soc(gauge);
-	if (gauge->is_warm_boot && saved_soc >= 0 &&
-	    (!boot_ocv_valid || abs(saved_soc - ocv_soc) <= MT6358_SAVED_SOC_MAX_DIFF))
-		gauge->soc = saved_soc;
-	else
+	if (boot_ocv_valid && ocv_soc <= MT6358_LOW_OCV_SOC_THRESHOLD) {
+		if (gauge->is_warm_boot && saved_soc >= 0 && saved_soc != ocv_soc)
+			dev_info(gauge->dev,
+				 "low boot OCV (ocv_soc=%d%% <= %d%%): rejecting stale saved_soc=%d%%\n",
+				 ocv_soc, MT6358_LOW_OCV_SOC_THRESHOLD, saved_soc);
 		gauge->soc = ocv_soc;
+	} else if (gauge->is_warm_boot && saved_soc >= 0 &&
+		   (!boot_ocv_valid || abs(saved_soc - ocv_soc) <= MT6358_SAVED_SOC_MAX_DIFF)) {
+		gauge->soc = saved_soc;
+	} else {
+		gauge->soc = ocv_soc;
+	}
 
 	gauge->initial_charge_uah = div_s64(gauge->total_cap_uah * gauge->soc, PERCENT);
 

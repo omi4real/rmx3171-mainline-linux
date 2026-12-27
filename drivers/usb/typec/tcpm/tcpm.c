@@ -5750,8 +5750,23 @@ static void run_state_machine(struct tcpm_port *port)
 			break;
 		}
 		tcpm_set_cc(port, TYPEC_CC_RD);
-		if (port->port_type == TYPEC_PORT_DRP)
+		if (port->port_type == TYPEC_PORT_DRP) {
 			tcpm_set_state(port, SRC_UNATTACHED, PD_T_DRP_SRC);
+		} else if (port->port_type == TYPEC_PORT_SNK) {
+			enum typec_cc_status cc1, cc2;
+
+			if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0) {
+				port->cc1 = cc1;
+				port->cc2 = cc2;
+				if (tcpm_port_is_sink(port) &&
+				    !tcpm_port_is_debug(port)) {
+					tcpm_log(port,
+						 "CC1: %u, CC2: %u [SNK_UNATTACHED]",
+						 cc1, cc2);
+					tcpm_set_state(port, SNK_ATTACH_WAIT, 0);
+				}
+			}
+		}
 		break;
 	case SNK_ATTACH_WAIT:
 		if (tcpm_port_is_debug_sink(port))
@@ -8355,7 +8370,7 @@ static void tcpm_fw_get_sink_caps_ext(struct tcpm_port *port,
 {
 	struct sink_caps_ext_data *caps = &port->sink_caps_ext;
 	int ret;
-	u32 val;
+	u32 val = 0;
 
 	/*
 	 * Load step represents the change in current per usec that a given
@@ -8384,9 +8399,10 @@ static void tcpm_fw_get_sink_caps_ext(struct tcpm_port *port,
 	 * is determined when populating Sink Caps Extended Data Block.
 	 */
 	if (port->self_powered) {
-		fwnode_property_read_u32(fwnode, "charging-adapter-pdp-milliwatt",
-					 &val);
-		caps->spr_op_pdp = (u8)(val / 1000);
+		ret = fwnode_property_read_u32(fwnode, "charging-adapter-pdp-milliwatt",
+					       &val);
+		if (!ret)
+			caps->spr_op_pdp = (u8)(val / 1000);
 		caps->modes |= SINK_MODE_BATT;
 	}
 

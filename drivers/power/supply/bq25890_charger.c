@@ -37,10 +37,13 @@
 #define PUMP_EXPRESS_VBUS_MARGIN_uV	1000000
 
 #define BQ25890_JEITA_POLL_INTERVAL	(5 * HZ)
+#define BQ25890_ADC_RETRY_INTERVAL	(1 * HZ)
 #define BQ25890_EXT_POWER_DEBOUNCE	msecs_to_jiffies(200)
 #define BQ25890_PD_RETRY_INTERVAL	(5 * HZ)
 #define BQ25890_HV_REENTRY_COOLDOWN	(30 * HZ)
 #define BQ25890_SUSPEND_STEPDOWN_MS	1000
+#define BQ25890_VINDPM_5V_UV		4400000
+#define BQ25890_VINDPM_9V_UV		8200000
 #define BQ25890_HV_DROP_VBAT_UV		4380000
 #define BQ25890_HV_ALLOW_VBAT_UV	4150000
 #define BQ25890_HV_ALLOW_TEMP_MC	40000
@@ -49,6 +52,8 @@
 #define BQ25890_TEMP_UNKNOWN_ICHG_UA	1536000
 #define BQ25890_COLD_HALT_TRIP_MC	0
 #define BQ25890_COLD_HALT_CLEAR_MC	2000
+#define BQ25890_WARM_THROTTLE_TRIP_MC	42000
+#define BQ25890_WARM_THROTTLE_CLEAR_MC	40000
 #define BQ25890_JEITA_WARM_TRIP_MC	45000
 #define BQ25890_JEITA_WARM_CLEAR_MC	43000
 #define BQ25890_USB_OVERHEAT_TRIP_MC	57000
@@ -181,10 +186,12 @@ struct bq25890_device {
 	bool cold_halted;
 	bool hot_halted;
 	bool warm_jeita;
+	bool warm_throttled;
 	bool chg_halted;
 	bool suspending;
 	bool pd_retry_needed;
 	bool pd_req_sent;
+	bool pd_hv_synced;
 	bool jeita_initialized;
 	const char *jeita_zone_name;
 	unsigned long last_pd_req_jiffies;
@@ -800,6 +807,26 @@ static int bq25890_charger_get_scaled_iinlim_regval(struct bq25890_device *bq,
 	return bq25890_find_idx(iinlim_ua, TBL_IINLIM);
 }
 
+static int bq25890_set_vindpm(struct bq25890_device *bq, u32 vindpm_uv)
+{
+	u8 idx;
+	int ret;
+
+	/*
+	 * Control VINDPM strictly via absolute REG0D (F_FORCE_VINDPM=1 +
+	 * F_VINDPM); never touch REG01 because BQ25890H repurposes REG01[7:1]
+	 * for DP/DM DAC and EN_12V.
+	 */
+	vindpm_uv = clamp_t(u32, vindpm_uv, 3900000, 15300000);
+	idx = bq25890_find_idx(vindpm_uv, TBL_VBUSV);
+
+	ret = bq25890_field_write(bq, F_FORCE_VINDPM, 1);
+	if (ret < 0)
+		return ret;
+
+	return bq25890_field_write(bq, F_VINDPM, idx);
+}
+
 static bool bq25890_is_pd_usb_type(int usb_type)
 {
 	return usb_type == POWER_SUPPLY_USB_TYPE_PD ||
@@ -939,10 +966,19 @@ static void bq25890_update_pd_supplier(struct bq25890_device *bq)
 
 update_fields:
 	mutex_lock(&bq->lock);
+	if (!pd_on || (bq->pd_voltage_uv > 5500000 && pd_uv <= 5500000))
+		bq->pd_hv_synced = false;
 	bq->pd_online = pd_on;
 	bq->pd_usb_type = pd_type;
 	bq->pd_voltage_uv = pd_uv;
 	bq->pd_current_ua = pd_ua;
+	if (bq->has_monitored_battery) {
+		if (pd_on && pd_uv >= 8500000 && bq->hv_allowed &&
+		    !bq->suspending && bq->state.online && !bq->state.hiz)
+			bq25890_set_vindpm(bq, BQ25890_VINDPM_9V_UV);
+		else
+			bq25890_set_vindpm(bq, BQ25890_VINDPM_5V_UV);
+	}
 	if (pd_on) {
 		bq25890_apply_pd_iinlim_locked(bq);
 	} else if (typec_high_curr) {
@@ -1068,6 +1104,8 @@ static irqreturn_t __bq25890_handle_irq(struct bq25890_device *bq)
 	new_adc_conv_rate = new_state.online && !new_state.hiz;
 
 	if (new_adc_conv_rate != adc_conv_rate) {
+		if (bq->has_monitored_battery && !new_adc_conv_rate)
+			bq25890_set_vindpm(bq, BQ25890_VINDPM_5V_UV);
 		ret = bq25890_field_write(bq, F_CONV_RATE, new_adc_conv_rate);
 		if (ret < 0)
 			goto error;
@@ -1210,6 +1248,7 @@ static int bq25890_hw_init(struct bq25890_device *bq)
 		bq25890_field_write(bq, F_HVDCP_EN, 0);
 		bq25890_field_write(bq, F_MAXC_EN, 0);
 		bq25890_field_write(bq, F_ICHG, safe_idx);
+		bq25890_set_vindpm(bq, BQ25890_VINDPM_5V_UV);
 	}
 
 	ret = bq25890_get_chip_state(bq, &bq->state);
@@ -1804,8 +1843,10 @@ static void bq25890_jeita_work(struct work_struct *work)
 	bool hv_ok = false, halt = false, new_hv = false;
 	bool online, prev_hv, prev_halt, state_changed = false;
 	bool pd_online, need_pd_update = false, suspending;
+	bool pd_need_stepdown, pd_need_hv_sync;
+	unsigned long pd_retry_delay;
 	unsigned int cstate;
-	u32 pd_voltage_uv;
+	u32 pd_voltage_uv, target_vindpm_uv;
 	const char *zone, *prev_zone;
 	u8 ichg_idx, vreg_idx;
 	union power_supply_propval pval;
@@ -1818,10 +1859,6 @@ static void bq25890_jeita_work(struct work_struct *work)
 	bat_ok = (bq25890_read_tz_temp(&bq->bat_tz, "battery-thermal", &bat_temp) == 0);
 	usb_l_ok = (bq25890_read_tz_temp(&bq->usb_l_tz, "usb-l-thermal", &usb_l_temp) == 0);
 	usb_r_ok = (bq25890_read_tz_temp(&bq->usb_r_tz, "usb-r-thermal", &usb_r_temp) == 0);
-
-	batv_raw = bq25890_field_read(bq, F_BATV);
-	if (batv_raw >= 0)
-		vbat_uv = 2304000 + batv_raw * 20000;
 
 	mutex_lock(&bq->lock);
 	if (bq25890_get_chip_state(bq, &chip_state) == 0 &&
@@ -1836,6 +1873,18 @@ static void bq25890_jeita_work(struct work_struct *work)
 	}
 
 	online = bq->state.online && !bq->state.hiz;
+	if (online)
+		bq25890_field_write(bq, F_CONV_RATE, 1);
+
+	/*
+	 * Read F_BATV only after F_CONV_RATE=1 is active. Raw 0 (2304 mV)
+	 * indicates an unconverted ADC register after unplug/suspend and must
+	 * remain invalid (vbat_uv = 0) so it cannot bypass the 4.15 V HV gate.
+	 */
+	batv_raw = bq25890_field_read(bq, F_BATV);
+	if (batv_raw > 0)
+		vbat_uv = 2304000 + batv_raw * 20000;
+
 	prev_hv = bq->hv_allowed;
 	prev_halt = bq->chg_halted;
 	prev_zone = bq->jeita_zone_name;
@@ -1849,7 +1898,7 @@ static void bq25890_jeita_work(struct work_struct *work)
 		 usb_r_temp <= BQ25890_USB_OVERHEAT_CLEAR_MC)
 		bq->usb_overheat = false;
 
-	/* Battery cold-halt, hot-halt, and warm-zone hysteresis */
+	/* Battery cold-halt, hot-halt, warm-zone, and warm-throttle hysteresis */
 	if (bat_ok) {
 		if (bat_temp <= BQ25890_COLD_HALT_TRIP_MC)
 			bq->cold_halted = true;
@@ -1865,6 +1914,11 @@ static void bq25890_jeita_work(struct work_struct *work)
 			bq->warm_jeita = true;
 		else if (bq->warm_jeita && bat_temp <= BQ25890_JEITA_WARM_CLEAR_MC)
 			bq->warm_jeita = false;
+
+		if (bat_temp >= BQ25890_WARM_THROTTLE_TRIP_MC)
+			bq->warm_throttled = true;
+		else if (bq->warm_throttled && bat_temp <= BQ25890_WARM_THROTTLE_CLEAR_MC)
+			bq->warm_throttled = false;
 	}
 
 	jeita_ichg_ua = bq->user_ichg_ua;
@@ -1916,16 +1970,16 @@ static void bq25890_jeita_work(struct work_struct *work)
 		jeita_vreg_uv = 4432000;
 		hv_ok = false;
 		zone = "COOL";
-	} else if (bat_temp < 42000) {
-		jeita_ichg_ua = 3008000;
-		jeita_vreg_uv = 4432000;
-		hv_ok = true;
-		zone = "NORMAL_FAST";
-	} else {
+	} else if (bq->warm_throttled) {
 		jeita_ichg_ua = 2048000;
 		jeita_vreg_uv = 4432000;
 		hv_ok = false;
 		zone = "WARM_THROTTLE";
+	} else {
+		jeita_ichg_ua = 3008000;
+		jeita_vreg_uv = 4432000;
+		hv_ok = true;
+		zone = "NORMAL_FAST";
 	}
 
 	if (!usb_l_ok || !usb_r_ok)
@@ -1961,9 +2015,24 @@ static void bq25890_jeita_work(struct work_struct *work)
 		bq->hv_cooldown_until = jiffies + BQ25890_HV_REENTRY_COOLDOWN;
 	}
 
+	if (!online || !new_hv)
+		bq->pd_hv_synced = false;
+
 	ichg_idx = bq25890_find_idx(target_ichg_ua, TBL_ICHG);
 	vreg_idx = bq25890_find_idx(target_vreg_uv, TBL_VREG);
 
+	/*
+	 * Program explicit REG0D VINDPM BEFORE any 9V->5V PD request so 8.2 V
+	 * VINDPM can never stay latched when VBUS steps down to 5 V. Only
+	 * raise to 8.2 V once PD confirms 9 V while HV remains allowed.
+	 */
+	if (online && !suspending && new_hv &&
+	    bq->pd_online && bq->pd_voltage_uv >= 8500000)
+		target_vindpm_uv = BQ25890_VINDPM_9V_UV;
+	else
+		target_vindpm_uv = BQ25890_VINDPM_5V_UV;
+
+	bq25890_set_vindpm(bq, target_vindpm_uv);
 	bq25890_field_write(bq, F_CHG_CFG, halt ? 0 : 1);
 	bq25890_field_write(bq, F_ICHG, ichg_idx);
 	bq25890_field_write(bq, F_VREG, vreg_idx);
@@ -1984,10 +2053,18 @@ static void bq25890_jeita_work(struct work_struct *work)
 		bq->jeita_initialized = true;
 		state_changed = true;
 	}
+
+	pd_need_stepdown = pd_online && !new_hv && pd_voltage_uv > 5500000;
+	pd_need_hv_sync = pd_online && new_hv && pd_voltage_uv <= 5500000;
+	pd_retry_delay = BQ25890_PD_RETRY_INTERVAL;
+	if (pd_need_hv_sync && !pd_need_stepdown && !bq->pd_retry_needed &&
+	    bq->pd_hv_synced)
+		pd_retry_delay = BQ25890_HV_REENTRY_COOLDOWN;
+
 	if (prev_hv != new_hv ||
-	    ((bq->pd_retry_needed || (pd_online && !new_hv && pd_voltage_uv > 5500000)) &&
+	    ((bq->pd_retry_needed || pd_need_stepdown || pd_need_hv_sync) &&
 	     (!bq->pd_req_sent ||
-	      time_after_eq(jiffies, bq->last_pd_req_jiffies + BQ25890_PD_RETRY_INTERVAL))))
+	      time_after_eq(jiffies, bq->last_pd_req_jiffies + pd_retry_delay))))
 		need_pd_update = true;
 	mutex_unlock(&bq->lock);
 
@@ -2010,6 +2087,10 @@ static void bq25890_jeita_work(struct work_struct *work)
 		bq->last_pd_req_jiffies = jiffies;
 		bq->pd_req_sent = true;
 		bq->pd_retry_needed = (pd_ret == -EAGAIN);
+		if (!new_hv)
+			bq->pd_hv_synced = false;
+		else if (pd_ret == 0 && bq->pd_online)
+			bq->pd_hv_synced = true;
 		mutex_unlock(&bq->lock);
 	}
 
@@ -2018,7 +2099,8 @@ static void bq25890_jeita_work(struct work_struct *work)
 
 	if (online && !suspending)
 		mod_delayed_work(system_power_efficient_wq, &bq->jeita_work,
-				 BQ25890_JEITA_POLL_INTERVAL);
+				 vbat_uv == 0 ? BQ25890_ADC_RETRY_INTERVAL :
+						BQ25890_JEITA_POLL_INTERVAL);
 }
 
 static int bq25890_stepdown_for_sleep(struct bq25890_device *bq,
@@ -2048,8 +2130,10 @@ static int bq25890_stepdown_for_sleep(struct bq25890_device *bq,
 	}
 	bq->hv_allowed = false;
 	bq->pd_retry_needed = false;
+	bq->pd_hv_synced = false;
 	safe_ichg_ua = min3(bq->user_ichg_ua, (u32)BQ25890_SUSPEND_SAFE_ICHG_UA,
 			    bq25890_cooling_ichg_tbl[bq->cooling_state]);
+	bq25890_set_vindpm(bq, BQ25890_VINDPM_5V_UV);
 	bq25890_field_write(bq, F_ICHG, bq25890_find_idx(safe_ichg_ua, TBL_ICHG));
 	bq25890_field_write(bq, F_ICO_EN, 0);
 	bq25890_field_write(bq, F_HVDCP_EN, 0);
@@ -2420,6 +2504,9 @@ static int bq25890_suspend(struct device *dev)
 	struct bq25890_device *bq = dev_get_drvdata(dev);
 
 	cancel_delayed_work_sync(&bq->jeita_work);
+
+	if (bq->has_monitored_battery)
+		bq25890_set_vindpm(bq, BQ25890_VINDPM_5V_UV);
 
 	/*
 	 * If charger is removed, while in suspend, make sure ADC is disabled
