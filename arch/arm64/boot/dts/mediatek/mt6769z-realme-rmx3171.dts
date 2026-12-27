@@ -1432,5 +1432,7 @@
 &mdcldma {
 	memory-region = <&ccci_tag_mem>, <&md_smem_ncache>, <&ccci_smem>, <&ccci_md1>;
 	memory-region-names = "ccci-tag-mem", "md-smem-ncache", "ccci-smem", "ccci-md1";
+	mediatek,pmic = <&pmic>;
+	vmodem-supply = <&mt6358_vmodem_reg>;
 	status = "okay";
 };
