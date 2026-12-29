@@ -28,6 +28,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/printk.h>
+#include <linux/random.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
@@ -35,6 +36,9 @@
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/string.h>
+#include <linux/time.h>
+#include <linux/timekeeping.h>
+#include <linux/unaligned.h>
 
 #define CCCI_TAG_MEM_EXPECTED_ADDR	0x9fff0000ULL
 #define CCCI_TAG_MEM_EXPECTED_SIZE	0x10000ULL
@@ -93,22 +97,53 @@
 #define SPM_MD1_PWR_CON			0x320
 #define SPM_AP_MDSRC_REQ		0x430
 
+#define MT6358_RTC_SPAR0		0x05b8
+#define MT6358_RTC_XTAL_EXIST_BIT	BIT(6)
 #define MT6358_DCXO_CW23		0x07be
 #define MT6358_BUCK_VMODEM_DBG0		0x159e
 #define MT6358_BUCK_VMODEM_ELR0		0x15a6
 
-/* Phase 1B Step 2 MD1 bring-up & AP_CCIF0 HS1 constants (verified stock 4.14) */
+/* Phase 1B Step 2/3 MD1 bring-up, AP_CCIF0 HS1/HS2, RPC & FS constants (verified stock 4.14) */
 #define MD_SMEM_NCACHE_EXPECTED_ADDR	0x72000000ULL
 #define MD_SMEM_NCACHE_MIN_SIZE		0x100000ULL
+#define MD_SMEM_NCACHE_EXPECTED_SIZE	0x00170000U
+#define MD_SMEM_NCACHE_MD_BASE		0x40000000U
+#define MD_SMEM_CACHE_EXPECTED_ADDR	0x78000000ULL
+#define MD_SMEM_CACHE_EXPECTED_SIZE	0x01600000U
+#define MD_SMEM_CACHE_MD_BASE		0x4e000000U
+
 #define MD_SMEM_MDCCCI_DBG_OFF		0x0000U
 #define MD_SMEM_MDSS_DBG_OFF		0x0800U
 #define MD_SMEM_MDSS_DBG_SIZE		0x2800U
 #define MD_SMEM_MDSS_DBG_MD_PA		0x40000800U
+#define MD_SMEM_RUNTIME_DATA_OFF	0x0000e800U
+#define MD_SMEM_AP_RUNTIME_SIZE		0x0800U
+#define MD_SMEM_MD_RUNTIME_OFF		0x0000f000U
+#define MD_SMEM_MD_RUNTIME_SIZE		0x0800U
 #define MD_SMEM_DBM_GUARD_SIZE		8U
 #define MD_SMEM_DBM_DATA_SIZE		160U
 #define MD_SMEM_DBM_TOTAL_SIZE		(MD_SMEM_DBM_DATA_SIZE + MD_SMEM_DBM_GUARD_SIZE * 2)
 #define MD_SMEM_DBM_OFF			(SZ_64K - MD_SMEM_DBM_TOTAL_SIZE)
 #define MD_SMEM_DBM_GUARD_MAGIC		0x44444444U
+
+#define MD_SMEM_USER16_OFF		0x00010000U
+#define MD_SMEM_USER16_SIZE		0x00008000U
+#define MD_SMEM_CCB_CTRL_OFF		0x00018000U
+#define MD_SMEM_CCB_CTRL_SIZE		0x00001000U
+#define MD_SMEM_NETD_OFF		0x00019000U
+#define MD_SMEM_NETD_SIZE		0x00001000U
+#define MD_SMEM_USB_OFF			0x0001a000U
+#define MD_SMEM_USB_SIZE		0x00001000U
+#define MD_SMEM_AUDIO_OFF		0x0001b000U
+#define MD_SMEM_AUDIO_SIZE		0x0000d000U
+#define MD_SMEM_CCISM_MCU_OFF		0x00028000U
+#define MD_SMEM_CCISM_MCU_SPAN		0x000b0140U
+#define MD_SMEM_CCISM_MCU_EXP_OFF	0x000dc400U
+#define MD_SMEM_CCISM_MCU_EXP_SIZE	0x0001e400U
+#define MD_SMEM_CCISM_MCU_EXP_SPAN	0x0001e140U
+#define MD_SMEM_NCACHE_ACTIVE_END	SZ_1M /* 0x00100000: page-aligned, below RAW_DFD */
+
+#define MD_IMG_RAW_SIZE_FALLBACK	0x0192ed00U
 
 #define INFRA_PERI2MD_PROT_EN		0x220
 #define INFRA_PERI2MD_PROT_RDY		0x228
@@ -152,21 +187,98 @@
 #define APCCIF_CHDATA			0x100
 #define APCCIF_SRAM_SIZE		512U
 #define APCCIF_SRAM_WORDS		(APCCIF_SRAM_SIZE / sizeof(u32))
+#define APCCIF_SRAM_TX_HDR_OFF		0x0f0U
+#define APCCIF_SRAM_TX_DATA_OFF		0x100U
 #define APCCIF_TRACE_MAGIC		0x7274626eU /* "nbtr" */
 
+#define CCIF_RINGQ_COUNT		8U
 #define CCIF_D2H_SRAM_BIT		15U
+#define CCIF_H2D_SRAM_CH		15U
 #define CCIF_D2H_EX_INIT_BIT		16U
-#define CCIF_IRQ_STORM_LIMIT		128
+#define CCIF_D2H_SEQ_ERR_BIT		21U
+#define CCIF_IRQ_SPURIOUS_LIMIT		128
+#define CCIF_IRQ_TOTAL_LIMIT		65536
+#define CCIF_DOORBELL_TIMEOUT_US	50000U
+
+#define CCIF_RB_HEAD_GUARD		0xee0000eeU
+#define CCIF_RB_TAIL_GUARD		0xff0000ffU
+#define CCIF_PKG_HEAD_MAGIC		0xaabbaabbU
+#define CCIF_PKG_TAIL_MAGIC		0xccddeeffU
+
+#define CCCI_CH_CONTROL_RX		0U
+#define CCCI_CH_CONTROL_TX		1U
+#define CCCI_CH_SYSTEM_RX		2U
+#define CCCI_CH_SYSTEM_TX		3U
+#define CCCI_CH_MD_LOG_RX		6U
+#define CCCI_CH_AT_RX			10U
+#define CCCI_CH_FS_RX			14U
+#define CCCI_CH_FS_TX			15U
+#define CCCI_CH_RPC_RX			32U
+#define CCCI_CH_RPC_TX			33U
+#define CCCI_CH_POLL_RX			67U
+#define CCCI_CH_MAX			198U
+
+#define CCCI_MAGIC_NUM			0xffffffffU
 #define MD_INIT_START_BOOT		0x00000000U
 #define MD_INIT_CHK_ID			0x5555ffffU
-#define MD_FEATURE_QUERY_PATTERN	0x49434343U /* "ICCC" */
+#define MD_FEATURE_QUERY_PATTERN	0x49434343U /* MD -> AP: LE "CCCI" */
+#define AP_FEATURE_QUERY_PATTERN	0x43434349U /* AP -> MD: LE "ICCC" (byte-reversed) */
 #define MD_FEATURE_COUNT		64U
+#define MD_DL_MTU_STOCK			0x00000df0U
+#define MD_UBIN_WMID_TYPE12		0x0000003fU
+
+#define CCCI_RPC_MAX_PKT_SIZE		2048U
+#define CCCI_RPC_MAX_PARAS		6U
+#define CCCI_RPC_REPLY_MASK		0xffff0000U
+
+#define CCCI_FS_MAX_PORTS		5U
+#define CCCI_FS_MAX_CHUNK_DATA		3456U
+#define CCCI_FS_CHUNK_HDR_LEN		20U
+#define CCCI_FS_MAX_STREAM_LEN		16584U
+#define CCCI_FS_MORE_CHUNKS_BIT		BIT(31)
+#define CCCI_FS_REPLY_MASK		0xffff0000U
+
+#define MD_FS_NO_ERROR			0
+#define MD_FS_ERROR_RESERVED		(-1)
+#define MD_FS_PARAM_ERROR		(-2)
+#define MD_FS_INVALID_HANDLE		(-6)
+#define MD_FS_FILE_NOT_FOUND		(-9)
+#define MD_FS_NO_MORE_FILES		(-18)
+#define MD_FS_PATH_NOT_FOUND		(-19)
+#define MD_FS_FILE_EXISTS		(-36)
+#define MD_FS_TOO_MANY_FILES		(-14)
+#define MD_FS_DISK_FULL			(-13)
+#define MD_FS_ATTR_DIR			0x10U
+#define MD_FS_ATTR_ARCHIVE		0x20U
+
+/* Verified from md1rom MIPS16e2 LUI/ADDIU FS_Open call sites */
+#define MD_FS_OPEN_READ_ONLY		0x00000100U
+#define MD_FS_OPEN_DIR			0x00000800U
+#define MD_FS_OPEN_CREATE		0x00010000U
+#define MD_FS_OPEN_CREATE_ALWAYS	0x00020000U
+#define MD_FS_CMPT_OP_OPEN		BIT(0)
+#define MD_FS_CMPT_OP_GETFILESIZE	BIT(1)
+#define MD_FS_CMPT_OP_SEEK		BIT(2)
+#define MD_FS_CMPT_OP_READ		BIT(3)
+#define MD_FS_CMPT_OP_CLOSE		BIT(4)
+
+#define SHADOW_FS_MAX_DIRS		64U
+#define SHADOW_FS_MAX_FILES		1024U
+#define SHADOW_FS_MAX_FDS		32U
+#define SHADOW_FS_MAX_PATH		192U
+#define SHADOW_FS_MAX_FILE_SIZE		(64U * 1024U)
+#define SHADOW_FS_MAX_TOTAL_BYTES	(8U * 1024U * 1024U)
+#define SHADOW_FS_VERBOSE_LOG_LIMIT	128U
+#define CCIF_RB_TX_WAIT_MS		200U
 
 #define P1B_S2_BUS_PROT_TIMEOUT_US	100000U
 #define P1B_S2_PLL_POLL_LOOPS		100U
 #define P1B_S2_HS1_DEFAULT_MS		10000U
 #define P1B_S2_HS1_MIN_MS		500U
 #define P1B_S2_HS1_MAX_MS		30000U
+#define P1B_S3_HS2_DEFAULT_MS		30000U
+#define P1B_S3_HS2_MIN_MS		2000U
+#define P1B_S3_HS2_MAX_MS		60000U
 
 #define CCCI_LK_MPU_MAX_ENTRIES		16U
 
@@ -201,6 +313,56 @@ struct emimpu_live_region {
 	bool active;
 };
 
+struct ccci_header {
+	__le32 data[2];
+	__le32 channel;
+	__le32 reserved;
+} __packed;
+
+static_assert(sizeof(struct ccci_header) == 16);
+
+struct ap_query_md_feature_v2 {
+	__le32 head_pattern;
+	u8 feature_set[MD_FEATURE_COUNT];
+	__le32 share_memory_support;
+	__le32 ap_runtime_data_addr;
+	__le32 ap_runtime_data_size;
+	__le32 md_runtime_data_addr;
+	__le32 md_runtime_data_size;
+	__le32 noncache_mpu_start;
+	__le32 noncache_mpu_size;
+	__le32 cache_mpu_start;
+	__le32 cache_mpu_size;
+	__le32 reserved_mpu[12];
+	__le32 tail_pattern;
+} __packed;
+
+static_assert(offsetof(struct ap_query_md_feature_v2, tail_pattern) == 0x98);
+static_assert(sizeof(struct ap_query_md_feature_v2) == 0x9c);
+
+struct ccci_runtime_feature {
+	u8 feature_id;
+	u8 support_info;
+	u8 reserved[2];
+	__le32 data_len;
+} __packed;
+
+static_assert(sizeof(struct ccci_runtime_feature) == 8);
+
+struct ccci_rb_ctrl {
+	__le32 read;
+	__le32 write;
+	__le32 length;
+} __packed;
+
+struct ccci_ringbuf {
+	struct ccci_rb_ctrl rx_control;
+	struct ccci_rb_ctrl tx_control;
+	u8 buffer[];
+} __packed;
+
+static_assert(sizeof(struct ccci_ringbuf) == 24);
+
 static bool test_tags;
 module_param(test_tags, bool, 0444);
 MODULE_PARM_DESC(test_tags, "Stage 1: read-only dump of ccci-tag-mem@9fff0000");
@@ -221,11 +383,24 @@ static bool test_p1b_s2;
 module_param(test_p1b_s2, bool, 0444);
 MODULE_PARM_DESC(test_p1b_s2, "Stage 5: Phase 1B Step 2 MD1 bring-up & AP_CCIF0 HS1 test (SIM-less)");
 
+static bool test_p1b_s3;
+module_param(test_p1b_s3, bool, 0444);
+MODULE_PARM_DESC(test_p1b_s3, "Stage 6: Phase 1B Step 3 AP Runtime Data, CCIF0 RPC/FS stub & HS2 test (SIM-less, zero eMMC)");
+
 static unsigned int p1b_s2_timeout_ms = P1B_S2_HS1_DEFAULT_MS;
 module_param(p1b_s2_timeout_ms, uint, 0444);
-MODULE_PARM_DESC(p1b_s2_timeout_ms, "Stage 5 HS1 polling timeout in ms (500..30000, default 10000)");
+MODULE_PARM_DESC(p1b_s2_timeout_ms, "Stage 5/6 HS1 polling timeout in ms (500..30000, default 10000)");
+
+static unsigned int p1b_s3_timeout_ms = P1B_S3_HS2_DEFAULT_MS;
+module_param(p1b_s3_timeout_ms, uint, 0444);
+MODULE_PARM_DESC(p1b_s3_timeout_ms, "Stage 6 HS2 event-loop timeout in ms (2000..60000, default 30000)");
 
 static bool pd_drv_registered;
+
+static const char *const md1_clk_names[] = {
+	"cldma-bclk", "ccif-ap", "ccif-md",
+	"ccif1-ap", "ccif1-md", "ccif2-ap", "ccif2-md",
+};
 
 struct p1b_s2_ctx {
 	struct device *dev;
@@ -234,8 +409,106 @@ struct p1b_s2_ctx {
 	atomic_t ccif_rx_mask;
 	atomic_t ccif_ex_mask;
 	atomic_t ccif0_irq_cnt;
+	atomic_t ccif0_spurious_cnt;
 	atomic_t ccif0_ex_irq_cnt;
+	atomic_t ccif0_ex_spurious_cnt;
 	atomic_t wdt_irq_cnt;
+};
+
+struct shadow_fs_file {
+	bool used;
+	char path[SHADOW_FS_MAX_PATH];
+	u8 *data;
+	u32 size;
+	u32 cap;
+};
+
+struct shadow_fs_fd {
+	bool used;
+	int file_idx;
+	u32 pos;
+	u32 flags;
+};
+
+struct shadow_fs_reasm {
+	bool active;
+	u32 fs_op_id;
+	u32 len;
+	u8 *buf;
+};
+
+struct shadow_fs_state {
+	char dirs[SHADOW_FS_MAX_DIRS][SHADOW_FS_MAX_PATH];
+	bool dir_used[SHADOW_FS_MAX_DIRS];
+	struct shadow_fs_file files[SHADOW_FS_MAX_FILES];
+	struct shadow_fs_fd fds[SHADOW_FS_MAX_FDS];
+	struct shadow_fs_reasm reasm[CCCI_FS_MAX_PORTS];
+	u8 *tx_stream;
+	u8 *tx_chunk;
+	u32 total_bytes;
+	u32 req_cnt;
+	u32 reply_cnt;
+};
+
+struct rmx3171_md1_session {
+	struct platform_device *pdev;
+	struct device *dev;
+	const char *tag;
+	size_t smem_map_size;
+
+	struct platform_device *pmic_pdev;
+	struct regmap *infracfg;
+	struct regmap *topckgen;
+	struct regmap *apmixed;
+	struct regmap *scpsys;
+	struct regmap *pmic_rm;
+
+	struct clk_bulk_data clks[ARRAY_SIZE(md1_clk_names)];
+	bool clks_acquired;
+	bool clks_enabled;
+
+	struct reset_control *rst_cldma_ao;
+	struct reset_control *rst_cldma_pd;
+	struct reset_control *rst_ccif;
+	struct regulator *vmodem;
+	bool vmodem_enabled;
+
+	void __iomem *cldma_ao;
+	void __iomem *cldma_pd;
+	void __iomem *ap_ccif0;
+	void __iomem *md_ccif0;
+	void __iomem *md1_cfg;
+	void __iomem *cen_emi;
+	void *smem_nc;
+	struct p1b_s2_ctx *ctx;
+	u32 *sram_snap;
+
+	int irq_ccif0;
+	int irq_ccif0_ex;
+	int irq_md_wdt;
+	bool irq_ccif0_req;
+	bool irq_ccif0_ex_req;
+	bool irq_md_wdt_req;
+
+	bool pm_enabled;
+	bool topckgen_cleared;
+	bool md1_powered;
+	bool md_let_go_done;
+	bool hs1_received;
+	bool hs2_received;
+	bool early_fault;
+	u32 topckgen_orig;
+	unsigned long start_jiffies;
+	u32 prev_s0;
+	u32 prev_s1;
+	u8 md_hs1_features[MD_FEATURE_COUNT];
+	u16 tx_seq[CCCI_CH_MAX];
+	struct ccci_ringbuf *rb_norm[CCIF_RINGQ_COUNT];
+	struct ccci_ringbuf *rb_exp[CCIF_RINGQ_COUNT];
+	u32 rpc_req_cnt;
+	u32 rpc_reply_cnt;
+	u32 other_rx_cnt;
+	struct shadow_fs_state *fs;
 };
 
 static bool contains_ci(const char *haystack, const char *needle)
@@ -988,15 +1261,21 @@ static irqreturn_t p1b_s2_ccif0_isr(int irq, void *data)
 {
 	struct p1b_s2_ctx *ctx = data;
 	u32 ch = readl(ctx->ap_ccif0 + APCCIF_RCHNUM);
+	u32 lo = ch & 0xffffU;
 	int cnt = atomic_inc_return(&ctx->ccif0_irq_cnt);
 
-	if (ch) {
-		atomic_or(ch, &ctx->ccif_rx_mask);
-		writel(ch & 0xffffU, ctx->ap_ccif0 + APCCIF_ACK);
+	if (lo) {
+		atomic_set(&ctx->ccif0_spurious_cnt, 0);
+		atomic_or(lo, &ctx->ccif_rx_mask);
+		writel(lo, ctx->ap_ccif0 + APCCIF_ACK);
 		complete(&ctx->ev_comp);
+	} else {
+		if (atomic_inc_return(&ctx->ccif0_spurious_cnt) >=
+		    CCIF_IRQ_SPURIOUS_LIMIT)
+			disable_irq_nosync(irq);
 	}
 
-	if (cnt >= CCIF_IRQ_STORM_LIMIT)
+	if (cnt >= CCIF_IRQ_TOTAL_LIMIT)
 		disable_irq_nosync(irq);
 
 	return IRQ_HANDLED;
@@ -1006,17 +1285,22 @@ static irqreturn_t p1b_s2_ccif0_ex_isr(int irq, void *data)
 {
 	struct p1b_s2_ctx *ctx = data;
 	u32 ch = readl(ctx->ap_ccif0 + APCCIF_RCHNUM);
+	u32 hi = ch & 0xffff0000U;
 	int cnt = atomic_inc_return(&ctx->ccif0_ex_irq_cnt);
 
-	if (ch) {
-		atomic_or(ch, &ctx->ccif_ex_mask);
-		atomic_or(ch, &ctx->ccif_rx_mask);
-		writel(ch & (0xffffU << CCIF_D2H_SRAM_BIT),
-		       ctx->ap_ccif0 + APCCIF_ACK);
+	if (hi) {
+		atomic_set(&ctx->ccif0_ex_spurious_cnt, 0);
+		atomic_or(hi, &ctx->ccif_ex_mask);
+		atomic_or(hi, &ctx->ccif_rx_mask);
+		writel(hi, ctx->ap_ccif0 + APCCIF_ACK);
 		complete(&ctx->ev_comp);
+	} else {
+		if (atomic_inc_return(&ctx->ccif0_ex_spurious_cnt) >=
+		    CCIF_IRQ_SPURIOUS_LIMIT)
+			disable_irq_nosync(irq);
 	}
 
-	if (cnt >= CCIF_IRQ_STORM_LIMIT)
+	if (cnt >= CCIF_IRQ_TOTAL_LIMIT)
 		disable_irq_nosync(irq);
 
 	return IRQ_HANDLED;
@@ -1160,7 +1444,8 @@ static int p1b_s2_md1_pll_init(struct device *dev, struct regmap *apmixed,
 	return 0;
 }
 
-static void p1b_s2_decode_hs1(struct device *dev, const u32 *sram)
+static void p1b_s2_decode_hs1(struct device *dev, const char *tag,
+			      const u32 *sram)
 {
 	u32 d0 = sram[0];
 	u32 d1 = sram[1];
@@ -1172,18 +1457,21 @@ static void p1b_s2_decode_hs1(struct device *dev, const u32 *sram)
 	u32 head_pat = sram[4];
 	u32 tail_pat = sram[21]; /* byte offset 16 + 4 + 64 = 84 */
 	const u8 *fset = (const u8 *)&sram[5];
-	char fbuf[160];
+	char fbuf[384];
 	int pos = 0;
 	u32 i;
 
-	dev_info(dev, "p1b_s2: HS1 ccci_hdr d0=0x%08x d1=0x%08x(%s) ch=%u seq=%u assert=%u rsv=0x%08x(%s)\n",
-		 d0, d1, d1 == MD_INIT_START_BOOT ? "MD_INIT_START_BOOT" : "OTHER",
+	dev_info(dev, "%s: HS1 ccci_hdr d0=0x%08x d1=0x%08x(%s) ch=%u seq=%u assert=%u rsv=0x%08x(%s)\n",
+		 tag, d0, d1,
+		 d1 == MD_INIT_START_BOOT ? "MD_INIT_START_BOOT" : "OTHER",
 		 ch, seq, assert_bit, rsv,
 		 rsv == MD_INIT_CHK_ID ? "MD_INIT_CHK_ID" : "MISMATCH");
 
-	dev_info(dev, "p1b_s2: HS1 md_query_ap_feature head=0x%08x(%s) tail=0x%08x(%s)\n",
-		 head_pat, head_pat == MD_FEATURE_QUERY_PATTERN ? "ICCC" : "BAD",
-		 tail_pat, tail_pat == MD_FEATURE_QUERY_PATTERN ? "ICCC" : "BAD");
+	dev_info(dev, "%s: HS1 md_query_ap_feature head=0x%08x(%s) tail=0x%08x(%s)\n",
+		 tag, head_pat,
+		 head_pat == MD_FEATURE_QUERY_PATTERN ? "MD_CCCI" : "BAD",
+		 tail_pat,
+		 tail_pat == MD_FEATURE_QUERY_PATTERN ? "MD_CCCI" : "BAD");
 
 	fbuf[0] = '\0';
 	for (i = 0; i < MD_FEATURE_COUNT; i++) {
@@ -1192,49 +1480,1970 @@ static void p1b_s2_decode_hs1(struct device *dev, const u32 *sram)
 					 "%s%u:m%u/v%u", pos ? " " : "",
 					 i, fset[i] & 0xfU, (fset[i] >> 4) & 0xfU);
 	}
-	dev_info(dev, "p1b_s2: HS1 features: %s\n", pos ? fbuf : "<none>");
+	dev_info(dev, "%s: HS1 features: %s\n", tag, pos ? fbuf : "<none>");
 }
 
-static int run_stage5_p1b_s2(struct platform_device *pdev)
+/* =========================================================================
+ * Phase 1B Step 3 helpers: LK tag lookup, CCIF0 ringbuffers, AP Runtime
+ * Data (V2 Multi-MPU + F0..F63), in-kernel SIM-less RPC, and ephemeral
+ * in-RAM shadow CCCI_FS stub (strictly ZERO eMMC writes, ZERO SMCs).
+ * =========================================================================
+ */
+
+static bool md1_read_lk_u32_tag(struct device_node *np, const char *want_name,
+				u32 *out_val)
 {
-	static const char *const clk_names[] = {
-		"cldma-bclk", "ccif-ap", "ccif-md",
-		"ccif1-ap", "ccif1-md", "ccif2-ap", "ccif2-md",
+	struct device_node *mem_np;
+	struct resource res;
+	resource_size_t size;
+	void *base;
+	u32 off = 0, idx;
+	bool found = false;
+
+	mem_np = of_parse_phandle(np, "memory-region", 0);
+	if (!mem_np)
+		return false;
+
+	if (of_address_to_resource(mem_np, 0, &res)) {
+		of_node_put(mem_np);
+		return false;
+	}
+	of_node_put(mem_np);
+
+	size = resource_size(&res);
+	if (res.start != CCCI_TAG_MEM_EXPECTED_ADDR ||
+	    size != CCCI_TAG_MEM_EXPECTED_SIZE)
+		return false;
+
+	base = memremap(res.start, (size_t)size, MEMREMAP_WC);
+	if (!base)
+		return false;
+
+	for (idx = 0; idx < CCCI_TAG_MAX_WALK; idx++) {
+		struct ccci_tag_v2 tag;
+		char name[CCCI_TAG_NAME_LEN_V2 + 1];
+
+		if ((u64)off + sizeof(tag) > size)
+			break;
+
+		memcpy(&tag, (const u8 *)base + off, sizeof(tag));
+		memcpy(name, tag.tag_name, CCCI_TAG_NAME_LEN_V2);
+		name[CCCI_TAG_NAME_LEN_V2] = '\0';
+
+		if (name[0] == '\0' || !isprint((unsigned char)name[0]))
+			break;
+		if (tag.data_offset > size ||
+		    tag.data_size > (u32)(size - tag.data_offset))
+			break;
+
+		if (!strcmp(name, want_name) && tag.data_size == sizeof(__le32)) {
+			__le32 tmp;
+
+			memcpy(&tmp, (const u8 *)base + tag.data_offset, 4);
+			*out_val = le32_to_cpu(tmp);
+			found = true;
+			break;
+		}
+
+		if (tag.next_tag_offset == 0 || tag.next_tag_offset <= off ||
+		    (u64)tag.next_tag_offset + sizeof(tag) > size)
+			break;
+		off = tag.next_tag_offset;
+	}
+
+	memunmap(base);
+	return found;
+}
+
+static void ccif_sram_write_aligned32(void __iomem *ap_ccif0, u32 sram_off,
+				      const void *src, size_t len)
+{
+	const u32 *words = src;
+	size_t i, nwords = len / sizeof(u32);
+
+	for (i = 0; i < nwords; i++)
+		writel(words[i],
+		       ap_ccif0 + APCCIF_CHDATA + sram_off + i * sizeof(u32));
+}
+
+static void ccif_sram_read_aligned32(void __iomem *ap_ccif0, u32 sram_off,
+				     u32 *dst, size_t nwords)
+{
+	size_t i;
+
+	for (i = 0; i < nwords; i++)
+		dst[i] = readl(ap_ccif0 + APCCIF_CHDATA + sram_off +
+			       i * sizeof(u32));
+}
+
+static int ccif_ring_doorbell(struct rmx3171_md1_session *s, u32 ch)
+{
+	u32 bit = BIT(ch);
+	u32 busy = 0;
+	int ret;
+
+	/* Match stock md_ccif_send(): ensure all SMEM/SRAM writes visible before doorbell */
+	mb();
+	ret = readl_poll_timeout_atomic(s->ap_ccif0 + APCCIF_BUSY, busy,
+					!(busy & bit), 10,
+					CCIF_DOORBELL_TIMEOUT_US);
+	if (ret) {
+		dev_warn(s->dev, "%s: ccif_ring_doorbell(ch=%u) BUSY timeout (0x%08x)\n",
+			 s->tag, ch, busy);
+		return ret;
+	}
+
+	writel(bit, s->ap_ccif0 + APCCIF_BUSY);
+	mb();
+	writel(ch, s->ap_ccif0 + APCCIF_TCHNUM);
+	mb();
+	return 0;
+}
+
+static void ccif_rb_copy_to_ring(u8 *ring, u32 ring_len, u32 pos,
+				 const void *src, u32 len)
+{
+	u32 first = min(len, ring_len - pos);
+
+	memcpy(ring + pos, src, first);
+	if (len > first)
+		memcpy(ring, (const u8 *)src + first, len - first);
+}
+
+static void ccif_rb_copy_from_ring(const u8 *ring, u32 ring_len, u32 pos,
+				   void *dst, u32 len)
+{
+	u32 first = min(len, ring_len - pos);
+
+	memcpy(dst, ring + pos, first);
+	if (len > first)
+		memcpy((u8 *)dst + first, ring, len - first);
+}
+
+static struct ccci_ringbuf *ccif_init_one_ringbuf(u8 *slot, u32 rx_len,
+						  u32 tx_len)
+{
+	__le32 guard_h = cpu_to_le32(CCIF_RB_HEAD_GUARD);
+	__le32 guard_t = cpu_to_le32(CCIF_RB_TAIL_GUARD);
+	struct ccci_ringbuf *rb = (struct ccci_ringbuf *)(slot + 8);
+	u8 *tail = slot + 8 + sizeof(*rb) + rx_len + tx_len;
+
+	memcpy(slot, &guard_h, 4);
+	memcpy(slot + 4, &guard_h, 4);
+
+	rb->rx_control.read = cpu_to_le32(0);
+	rb->rx_control.write = cpu_to_le32(0);
+	rb->rx_control.length = cpu_to_le32(rx_len);
+	rb->tx_control.read = cpu_to_le32(0);
+	rb->tx_control.write = cpu_to_le32(0);
+	rb->tx_control.length = cpu_to_le32(tx_len);
+
+	if (rx_len + tx_len > 0)
+		memset(rb->buffer, 0, rx_len + tx_len);
+
+	memcpy(tail, &guard_t, 4);
+	memcpy(tail + 4, &guard_t, 4);
+	return rb;
+}
+
+static void md1_init_ccif_ringbufs(struct rmx3171_md1_session *s)
+{
+	static const u32 norm_rx[CCIF_RINGQ_COUNT] = {
+		0x14000, 0x14000, 0x0a000, 0x14000,
+		0x05000, 0x05000, 0x10000, 0x00000,
 	};
-	struct device *dev = &pdev->dev;
+	static const u32 norm_tx[CCIF_RINGQ_COUNT] = {
+		0x20000, 0x0a000, 0x02000, 0x0a000,
+		0x05000, 0x05000, 0x10000, 0x00000,
+	};
+	static const u32 exp_sz[CCIF_RINGQ_COUNT] = {
+		0x03000, 0x08000, 0x02000, 0x00000,
+		0x00000, 0x00000, 0x02000, 0x00000,
+	};
+	u32 off_n = MD_SMEM_CCISM_MCU_OFF;
+	u32 off_e = MD_SMEM_CCISM_MCU_EXP_OFF;
+	u32 q;
+
+	for (q = 0; q < CCIF_RINGQ_COUNT; q++) {
+		s->rb_norm[q] = ccif_init_one_ringbuf((u8 *)s->smem_nc + off_n,
+						      norm_rx[q], norm_tx[q]);
+		off_n += norm_rx[q] + norm_tx[q] + 0x28U;
+
+		s->rb_exp[q] = ccif_init_one_ringbuf((u8 *)s->smem_nc + off_e,
+						     exp_sz[q], exp_sz[q]);
+		off_e += exp_sz[q] * 2U + 0x28U;
+	}
+	wmb();
+
+	dev_info(s->dev, "%s: initialized CCIF0 ringbufs norm=0x%x(span=0x%x) exp=0x%x(span=0x%x)\n",
+		 s->tag, MD_SMEM_CCISM_MCU_OFF,
+		 off_n - MD_SMEM_CCISM_MCU_OFF,
+		 MD_SMEM_CCISM_MCU_EXP_OFF,
+		 off_e - MD_SMEM_CCISM_MCU_EXP_OFF);
+}
+
+static int ccif_rb_readable(struct ccci_ringbuf *rb)
+{
+	u32 r, w, len, all_data, magic, data_len, pkg_len, f0, f1;
+	__le32 hdr[2], ftr[2];
+	const u8 *rx_buf;
+
+	if (!rb)
+		return -EINVAL;
+
+	len = le32_to_cpu(READ_ONCE(rb->rx_control.length));
+	if (!len)
+		return 0;
+
+	r = le32_to_cpu(READ_ONCE(rb->rx_control.read));
+	w = le32_to_cpu(READ_ONCE(rb->rx_control.write));
+	rmb();
+
+	if (r >= len || w >= len)
+		return -EIO;
+
+	all_data = (w >= r) ? (w - r) : (len - r + w);
+	if (all_data == 0)
+		return 0;
+	if (all_data < 0x20U)
+		return -EPROTO;
+
+	rx_buf = rb->buffer;
+	ccif_rb_copy_from_ring(rx_buf, len, r, hdr, sizeof(hdr));
+	magic = le32_to_cpu(hdr[0]);
+	data_len = le32_to_cpu(hdr[1]);
+	if (magic != CCIF_PKG_HEAD_MAGIC)
+		return -EBADMSG;
+
+	/* Bounds-check before ALIGN8+16 arithmetic to prevent u32 wraparound */
+	if (len < 16U || data_len > len - 16U)
+		return -EMSGSIZE;
+
+	pkg_len = (data_len + 0x17U) & ~7U;
+	if (pkg_len > all_data || pkg_len > len)
+		return -EMSGSIZE;
+
+	ccif_rb_copy_from_ring(rx_buf, len, (r + pkg_len - 8U) % len, ftr,
+			       sizeof(ftr));
+	f0 = le32_to_cpu(ftr[0]);
+	f1 = le32_to_cpu(ftr[1]);
+	if (f0 != CCIF_PKG_TAIL_MAGIC || f1 != CCIF_PKG_TAIL_MAGIC)
+		return -EBADMSG;
+
+	return (int)data_len;
+}
+
+static void ccif_rb_read_and_advance(struct ccci_ringbuf *rb, void *dst,
+				     u32 data_len)
+{
+	u32 len = le32_to_cpu(READ_ONCE(rb->rx_control.length));
+	u32 r = le32_to_cpu(READ_ONCE(rb->rx_control.read));
+	u32 pkg_len = (data_len + 0x17U) & ~7U;
+
+	ccif_rb_copy_from_ring(rb->buffer, len, (r + 8U) % len, dst, data_len);
+	mb();
+	WRITE_ONCE(rb->rx_control.read, cpu_to_le32((r + pkg_len) % len));
+	mb();
+}
+
+static int ccif_rb_write_pkt(struct rmx3171_md1_session *s, u32 q,
+			     const void *data, u32 data_len)
+{
+	struct ccci_ringbuf *rb;
+	u32 rx_len, tx_len, r, w, free_sz = 0, pkg_len, pad_len;
+	unsigned long deadline;
+	__le32 hdr[2], ftr[2];
+	static const u8 zeros[8] = {};
+	u8 *tx_buf;
+
+	if (q >= CCIF_RINGQ_COUNT || !s->rb_norm[q])
+		return -EINVAL;
+
+	rb = s->rb_norm[q];
+	rx_len = le32_to_cpu(READ_ONCE(rb->rx_control.length));
+	tx_len = le32_to_cpu(READ_ONCE(rb->tx_control.length));
+	if (tx_len < 32U || data_len > tx_len - 24U)
+		return -ENOSPC;
+
+	pkg_len = (data_len + 0x17U) & ~7U;
+
+	/*
+	 * Bounded wait for MD1 to drain prior TX packets (needed for multi-chunk
+	 * CCCI_FS replies up to ~16.6 KiB into the 20 KiB Q4 TX ringbuffer).
+	 * Stock ccci_ringbuf_writeable strictly requires free_sz > pkg_len.
+	 */
+	deadline = jiffies + msecs_to_jiffies(CCIF_RB_TX_WAIT_MS);
+	for (;;) {
+		r = le32_to_cpu(READ_ONCE(rb->tx_control.read));
+		w = le32_to_cpu(READ_ONCE(rb->tx_control.write));
+		rmb();
+
+		if (r >= tx_len || w >= tx_len)
+			return -EIO;
+
+		if (r == w)
+			free_sz = tx_len - 1U;
+		else if (r < w)
+			free_sz = r - w - 1U + tx_len;
+		else
+			free_sz = r - w - 1U;
+
+		if (free_sz > pkg_len)
+			break;
+		if (!time_before(jiffies, deadline)) {
+			dev_warn(s->dev, "%s: ringbuf Q%u full after %ums (free=%u need>%u)\n",
+				 s->tag, q, CCIF_RB_TX_WAIT_MS, free_sz,
+				 pkg_len);
+			return -ENOSPC;
+		}
+		usleep_range(100, 200);
+	}
+
+	tx_buf = rb->buffer + rx_len;
+	hdr[0] = cpu_to_le32(CCIF_PKG_HEAD_MAGIC);
+	hdr[1] = cpu_to_le32(data_len);
+	ftr[0] = cpu_to_le32(CCIF_PKG_TAIL_MAGIC);
+	ftr[1] = cpu_to_le32(CCIF_PKG_TAIL_MAGIC);
+
+	ccif_rb_copy_to_ring(tx_buf, tx_len, w, hdr, sizeof(hdr));
+	ccif_rb_copy_to_ring(tx_buf, tx_len, (w + 8U) % tx_len, data, data_len);
+	pad_len = pkg_len - 16U - data_len;
+	if (pad_len)
+		ccif_rb_copy_to_ring(tx_buf, tx_len,
+				     (w + 8U + data_len) % tx_len, zeros,
+				     pad_len);
+	ccif_rb_copy_to_ring(tx_buf, tx_len, (w + pkg_len - 8U) % tx_len, ftr,
+			     sizeof(ftr));
+
+	/* Stock ccci_ringbuf_write issues dsb sy before advancing tx.write */
+	mb();
+	WRITE_ONCE(rb->tx_control.write, cpu_to_le32((w + pkg_len) % tx_len));
+	mb();
+
+	return ccif_ring_doorbell(s, q);
+}
+
+static u32 md1_encode_tx_ch_seq(struct rmx3171_md1_session *s, u16 ch)
+{
+	u32 seq = 0;
+
+	if (ch < CCCI_CH_MAX) {
+		seq = s->tx_seq[ch] & 0x7fffU;
+		s->tx_seq[ch] = (s->tx_seq[ch] + 1U) & 0x7fffU;
+	}
+
+	/*
+	 * Stock md_ccif_op_send_skb sets BIT(31) (assert_bit=1) on all channels
+	 * during BOOT_WAITING_FOR_HS2; monotonic tx_seq[ch] from 0 matches MD1's
+	 * ccci_debug_check_seq expectation.
+	 */
+	return (u32)ch | (seq << 16) | BIT(31);
+}
+
+static void md1_init_dbm_and_thermal(struct rmx3171_md1_session *s)
+{
+	u8 *dbm = (u8 *)s->smem_nc + MD_SMEM_DBM_OFF;
+	__le32 guard = cpu_to_le32(MD_SMEM_DBM_GUARD_MAGIC);
+	__le32 cal[6] = {
+		cpu_to_le32(0x00dae7bfU),
+		cpu_to_le32(0x0097c676U),
+		cpu_to_le32(0x0056c696U),
+		cpu_to_le32(0x0056c696U),
+		cpu_to_le32(0x00d84a75U),
+		cpu_to_le32(0x0108d2d7U),
+	};
+
+	memset(dbm, 0, MD_SMEM_DBM_TOTAL_SIZE);
+	memcpy(dbm + 0x00, &guard, 4);
+	memcpy(dbm + 0x04, &guard, 4);
+	memcpy(dbm + 0xa8, &guard, 4);
+	memcpy(dbm + 0xac, &guard, 4);
+
+	/* Stock init_md1_section_level() writes 6 calibration words at +0x50..5c, +0x8c..90 */
+	memcpy(dbm + 0x50, &cal[0], 16);
+	memcpy(dbm + 0x8c, &cal[4], 8);
+	wmb();
+}
+
+static int md1_append_rt_feature(u8 *base, size_t max_len, size_t *pos,
+				 u8 fid, u8 support_info, const void *payload,
+				 u32 data_len)
+{
+	struct ccci_runtime_feature hdr;
+
+	if (*pos + sizeof(hdr) + data_len > max_len)
+		return -ENOSPC;
+
+	hdr.feature_id = fid;
+	hdr.support_info = support_info;
+	hdr.reserved[0] = 0;
+	hdr.reserved[1] = 0;
+	hdr.data_len = cpu_to_le32(data_len);
+
+	memcpy(base + *pos, &hdr, sizeof(hdr));
+	*pos += sizeof(hdr);
+	if (data_len && payload) {
+		memcpy(base + *pos, payload, data_len);
+		*pos += data_len;
+	}
+	return 0;
+}
+
+static int md1_prepare_and_send_runtime_data(struct rmx3171_md1_session *s)
+{
+	u8 ap_rt_fset[MD_FEATURE_COUNT];
+	u8 *rt_buf;
+	size_t pos = 0;
+	u32 md1img_size = MD_IMG_RAW_SIZE_FALLBACK;
+	u32 rtc_spar0 = 0;
+	bool xtal_exist = false;
+	struct timespec64 ts;
+	struct ccci_header ccci_h;
+	struct ap_query_md_feature_v2 query;
+	u32 f;
+	int ret;
+
+	if (!md1_read_lk_u32_tag(s->dev->of_node, "md1img", &md1img_size))
+		dev_warn(s->dev, "%s: LK tag 'md1img' unavailable, fallback=0x%08x\n",
+			 s->tag, md1img_size);
+
+	if (s->pmic_rm &&
+	    !regmap_read(s->pmic_rm, MT6358_RTC_SPAR0, &rtc_spar0)) {
+		xtal_exist = !!(rtc_spar0 & MT6358_RTC_XTAL_EXIST_BIT);
+		dev_info(s->dev, "%s: MT6358 RTC_SPAR0[0x%04x]=0x%04x xtal_exist=%u\n",
+			 s->tag, MT6358_RTC_SPAR0, rtc_spar0, xtal_exist);
+	}
+
+	/*
+	 * Stock 4.14 AP runtime feature capability table (verified against
+	 * stock_414_syms.elf ccci_md_prepare_runtime_data & RMX3171 LK tags).
+	 */
+	memset(ap_rt_fset, 0, sizeof(ap_rt_fset));
+	ap_rt_fset[0] = 0x02;  /* BOOT_INFO */
+	ap_rt_fset[1] = 0x02;  /* EXCEPTION_SHARE_MEMORY */
+	ap_rt_fset[2] = 0x02;  /* CCIF_SHARE_MEMORY (SMEM_USER 19) */
+	ap_rt_fset[3] = 0x01;  /* FS_SHARE_MEMORY (not supported) */
+	ap_rt_fset[4] = 0x01;  /* MD1_MD3_SHARE_MEMORY (not supported) */
+	ap_rt_fset[5] = 0x02;  /* MISC_INFO_HWRW */
+	ap_rt_fset[6] = xtal_exist ? 0x01 : 0x02; /* MISC_INFO_32K_LESS */
+	ap_rt_fset[7] = 0x02;  /* MISC_INFO_RANDOM_SEED */
+	ap_rt_fset[8] = 0x02;  /* MISC_INFO_GPS_COCLOCK */
+	ap_rt_fset[9] = 0x02;  /* MISC_INFO_SBP_ID */
+	ap_rt_fset[10] = 0x02; /* MISC_INFO_CCCI */
+	ap_rt_fset[11] = 0x02; /* MISC_INFO_CLIB_TIME */
+	ap_rt_fset[12] = 0x02; /* MISC_INFO_C2K */
+	ap_rt_fset[13] = 0x03; /* MD_IMAGE_START_MEMORY */
+	ap_rt_fset[14] = 0x02; /* EE_AFTER_EPOF (SMEM_USER 16) */
+	ap_rt_fset[15] = 0x02; /* CCB_SHARE_MEMORY */
+	ap_rt_fset[16] = 0x02; /* DHL_RAW_SHARE_MEMORY */
+	ap_rt_fset[17] = 0x02; /* LWA_NETD_SHARE_MEMORY */
+	ap_rt_fset[18] = 0x02; /* USB_SHARE_MEMORY (SMEM_USER 8) */
+	ap_rt_fset[19] = 0x02; /* MISC_19 */
+	ap_rt_fset[20] = 0x02; /* DL_MTU */
+	ap_rt_fset[21] = 0x01;
+	ap_rt_fset[22] = 0x00;
+	ap_rt_fset[23] = 0x00;
+	ap_rt_fset[24] = 0x01;
+	ap_rt_fset[25] = 0x02; /* LWA_SHARE_MEMORY (SMEM_USER 11) */
+	ap_rt_fset[26] = 0x02; /* AUDIO_SHARE_MEMORY (SMEM_USER 9) */
+	ap_rt_fset[27] = 0x02; /* MULTI_MPU (selects V2 SRAM reply) */
+	ap_rt_fset[28] = 0x02; /* CCISM_MCU_EXP (SMEM_USER 20, mandatory!) */
+	ap_rt_fset[29] = 0x01; /* PHY_CAP (absent on RMX3171) */
+	ap_rt_fset[30] = 0x02; /* POST_DUMP (SMEM_USER 22) */
+	ap_rt_fset[31] = 0x01; /* WIFI_PROXY (SMEM_USER 24) */
+	ap_rt_fset[32] = 0x03; /* MTEE (0 -> disabled) */
+
+	rt_buf = kzalloc(MD_SMEM_AP_RUNTIME_SIZE, GFP_KERNEL);
+	if (!rt_buf)
+		return -ENOMEM;
+
+	ktime_get_real_ts64(&ts);
+
+	for (f = 0; f < MD_FEATURE_COUNT; f++) {
+		u8 md_b = s->md_hs1_features[f];
+		u8 ap_b = ap_rt_fset[f];
+		u8 md_mask = md_b & 0xfU;
+		u8 md_ver = (md_b >> 4) & 0xfU;
+		u8 ap_ver = (ap_b >> 4) & 0xfU;
+		u8 si;
+		__le32 pay[4] = {};
+		u32 plen = 0;
+
+		if (md_mask == 2 && !(ap_b & 0xeU)) {
+			dev_err(s->dev, "%s: MD mandatory feature F%u unsupported\n",
+				s->tag, f);
+			kfree(rt_buf);
+			return -EOPNOTSUPP;
+		}
+
+		if (md_mask == 0) {
+			si = md_b;
+		} else if (md_mask == 1) {
+			si = 0;
+		} else if (md_mask == 2) {
+			si = md_b;
+		} else if (md_mask == 3) {
+			if (md_ver == ap_ver && (ap_b & 0xeU))
+				si = (ap_b & 0xf0U) | 0x02U;
+			else
+				si = (ap_b & 0xf0U) | 0x01U;
+		} else if (md_mask == 4) {
+			if (md_ver >= ap_ver && (ap_b & 0xeU))
+				si = (ap_b & 0xf0U) | 0x02U;
+			else
+				si = (ap_b & 0xf0U) | 0x01U;
+		} else {
+			si = 0x01U;
+		}
+
+		if ((si & 0xfU) == 0x02U) {
+			switch (f) {
+			case 0: /* BOOT_INFO: normal boot, ch=0, ready_id=0 */
+				plen = 16;
+				break;
+			case 1: /* EXCEPTION_SHARE_MEMORY: base + hardcoded 64K */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE);
+				pay[1] = cpu_to_le32(SZ_64K);
+				plen = 8;
+				break;
+			case 2: /* CCISM_MCU normal ringbufs (shrunk to 0xb0140) */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_CCISM_MCU_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_CCISM_MCU_SPAN);
+				plen = 8;
+				break;
+			case 5: /* MISC_INFO_HWRW */
+			case 6: /* MISC_INFO_32K_LESS */
+			case 8: /* MISC_INFO_GPS_COCLOCK */
+			case 12: /* MISC_INFO_C2K (0) */
+			case 19: /* MISC_19 */
+				plen = 16;
+				break;
+			case 7: /* MISC_INFO_RANDOM_SEED */
+				pay[0] = cpu_to_le32(get_random_u32());
+				plen = 16;
+				break;
+			case 9: /* MISC_INFO_SBP_ID: sbp=0, wmid=0x3f (md_type=12) */
+				pay[0] = cpu_to_le32(0);
+				pay[1] = cpu_to_le32(MD_UBIN_WMID_TYPE12);
+				plen = 16;
+				break;
+			case 10: /* MISC_INFO_CCCI: SEQ_CHECK | POLL_MD_EN */
+				pay[0] = cpu_to_le32(0x3U);
+				plen = 16;
+				break;
+			case 11: /* MISC_INFO_CLIB_TIME: tv_sec, tv_usec, tz_g, tz_minw */
+				pay[0] = cpu_to_le32((u32)ts.tv_sec);
+				pay[1] = cpu_to_le32((u32)(ts.tv_nsec / 1000L));
+				pay[2] = cpu_to_le32(0);
+				pay[3] = cpu_to_le32((u32)sys_tz.tz_minuteswest);
+				plen = 16;
+				break;
+			case 13: /* MD_IMAGE_START_MEMORY */
+				pay[0] = cpu_to_le32((u32)MD1_IMG_PHYS_ADDR);
+				pay[1] = cpu_to_le32(md1img_size);
+				plen = 8;
+				break;
+			case 14: /* SMEM_USER 16 */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_USER16_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_USER16_SIZE);
+				plen = 8;
+				break;
+			case 15: /* CCB_SHARE_MEMORY */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_CCB_CTRL_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_CCB_CTRL_SIZE);
+				pay[2] = cpu_to_le32(MD_SMEM_CACHE_MD_BASE);
+				pay[3] = cpu_to_le32(0x00600000U);
+				plen = 16;
+				break;
+			case 16: /* DHL_RAW_SHARE_MEMORY */
+				pay[0] = cpu_to_le32(MD_SMEM_CACHE_MD_BASE +
+						     0x00200000U);
+				pay[1] = cpu_to_le32(0x01400000U);
+				plen = 8;
+				break;
+			case 17: /* LWA_NETD_SHARE_MEMORY */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_NETD_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_NETD_SIZE);
+				plen = 8;
+				break;
+			case 18: /* USB_SHARE_MEMORY */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_USB_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_USB_SIZE);
+				plen = 8;
+				break;
+			case 20: /* DL_MTU */
+				pay[0] = cpu_to_le32(MD_DL_MTU_STOCK);
+				plen = 4;
+				break;
+			case 25: /* LWA SMEM 11 (size 0 at end of ncache) */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_NCACHE_EXPECTED_SIZE);
+				pay[1] = cpu_to_le32(0);
+				plen = 8;
+				break;
+			case 26: /* AUDIO SMEM 9 */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_AUDIO_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_AUDIO_SIZE);
+				plen = 8;
+				break;
+			case 27: /* MULTI_MPU: flag-only, 0-byte payload */
+				plen = 0;
+				break;
+			case 28: /* CCISM_MCU_EXP SMEM 20 (full 0x1e400 region size) */
+				pay[0] = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						     MD_SMEM_CCISM_MCU_EXP_OFF);
+				pay[1] = cpu_to_le32(MD_SMEM_CCISM_MCU_EXP_SIZE);
+				plen = 8;
+				break;
+			case 30: /* POST_DUMP SMEM 22 */
+				pay[0] = cpu_to_le32(MD_SMEM_CACHE_MD_BASE);
+				pay[1] = cpu_to_le32(0x01400000U);
+				plen = 8;
+				break;
+			case 32: /* MTEE: 0 = disabled */
+				pay[0] = cpu_to_le32(0);
+				plen = 4;
+				break;
+			default:
+				si = (si & 0xf0U) | 0x01U;
+				plen = 0;
+				break;
+			}
+		}
+
+		ret = md1_append_rt_feature(rt_buf, MD_SMEM_AP_RUNTIME_SIZE,
+					    &pos, (u8)f, si, pay, plen);
+		if (ret) {
+			dev_err(s->dev, "%s: AP runtime data overflow at F%u\n",
+				s->tag, f);
+			kfree(rt_buf);
+			return ret;
+		}
+	}
+
+	/* Write AP runtime data at 0x7200e800 and clear MD runtime slot at 0x7200f000 */
+	memcpy((u8 *)s->smem_nc + MD_SMEM_RUNTIME_DATA_OFF, rt_buf,
+	       MD_SMEM_AP_RUNTIME_SIZE);
+	memset((u8 *)s->smem_nc + MD_SMEM_MD_RUNTIME_OFF, 0,
+	       MD_SMEM_MD_RUNTIME_SIZE);
+	kfree(rt_buf);
+
+	/* Stock md_cd_send_runtime_data_v2 initializes DBM + thermal calibration right before doorbell */
+	md1_init_dbm_and_thermal(s);
+
+	/* Prepare V2 Multi-MPU CCIF0 SRAM reply (16B hdr @ +0xf0, 156B query @ +0x100) */
+	ccci_h.data[0] = cpu_to_le32(0);
+	ccci_h.data[1] = cpu_to_le32(sizeof(ccci_h) + sizeof(query)); /* 0xac */
+	ccci_h.channel = cpu_to_le32(CCCI_CH_CONTROL_TX);
+	ccci_h.reserved = cpu_to_le32(MD_INIT_CHK_ID);
+
+	memset(&query, 0, sizeof(query));
+	query.head_pattern = cpu_to_le32(AP_FEATURE_QUERY_PATTERN);
+	query.feature_set[1] = 0x10;
+	query.share_memory_support = cpu_to_le32(2U);
+	query.ap_runtime_data_addr = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						 MD_SMEM_RUNTIME_DATA_OFF);
+	query.ap_runtime_data_size = cpu_to_le32(MD_SMEM_AP_RUNTIME_SIZE);
+	query.md_runtime_data_addr = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE +
+						 MD_SMEM_MD_RUNTIME_OFF);
+	query.md_runtime_data_size = cpu_to_le32(MD_SMEM_MD_RUNTIME_SIZE);
+	query.noncache_mpu_start = cpu_to_le32(MD_SMEM_NCACHE_MD_BASE);
+	query.noncache_mpu_size = cpu_to_le32(MD_SMEM_NCACHE_EXPECTED_SIZE);
+	query.cache_mpu_start = cpu_to_le32(MD_SMEM_CACHE_MD_BASE);
+	query.cache_mpu_size = cpu_to_le32(MD_SMEM_CACHE_EXPECTED_SIZE);
+	query.tail_pattern = cpu_to_le32(AP_FEATURE_QUERY_PATTERN);
+
+	/* Strict 32-bit aligned MMIO writes; leaves SRAM tail (+0x19c..+0x1ff) untouched */
+	ccif_sram_write_aligned32(s->ap_ccif0, APCCIF_SRAM_TX_HDR_OFF,
+				  &ccci_h, sizeof(ccci_h));
+	ccif_sram_write_aligned32(s->ap_ccif0, APCCIF_SRAM_TX_DATA_OFF,
+				  &query, sizeof(query));
+
+	ret = ccif_ring_doorbell(s, CCIF_H2D_SRAM_CH);
+	dev_info(s->dev, "%s: sent AP Runtime Data V2 (rt_blob=%zu B, sram_pkt=0x%zx, md1img=0x%08x, xtal=%u, doorbell=%d)\n",
+		 s->tag, pos, sizeof(ccci_h) + sizeof(query), md1img_size,
+		 xtal_exist, ret);
+	return ret;
+}
+
+/* --- Early In-Kernel SIM-less CCCI_RPC Handler (CCIF0 Q1, RX=32 -> TX=33) --- */
+
+struct rpc_tlv_view {
+	u32 len;
+	const u8 *data;
+};
+
+static int rpc_send_reply(struct rmx3171_md1_session *s, u32 rpc_index,
+			  u32 req_op_id, u32 para_num,
+			  const struct rpc_tlv_view *pkts)
+{
+	u8 *buf;
+	struct ccci_header hdr;
+	__le32 w;
+	u32 off = sizeof(hdr) + 8U;
+	u32 i;
+	int ret;
+
+	buf = kzalloc(CCCI_RPC_MAX_PKT_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	for (i = 0; i < para_num; i++) {
+		u32 aligned = ALIGN(pkts[i].len, 4U);
+
+		if (off + 4U + aligned > CCCI_RPC_MAX_PKT_SIZE) {
+			kfree(buf);
+			return -EMSGSIZE;
+		}
+		w = cpu_to_le32(pkts[i].len);
+		memcpy(buf + off, &w, 4);
+		off += 4;
+		if (pkts[i].len && pkts[i].data)
+			memcpy(buf + off, pkts[i].data, pkts[i].len);
+		off += aligned;
+	}
+
+	hdr.data[0] = cpu_to_le32(0);
+	hdr.data[1] = cpu_to_le32(off);
+	hdr.channel = cpu_to_le32(md1_encode_tx_ch_seq(s, CCCI_CH_RPC_TX));
+	hdr.reserved = cpu_to_le32(rpc_index);
+	memcpy(buf, &hdr, sizeof(hdr));
+
+	w = cpu_to_le32(req_op_id | CCCI_RPC_REPLY_MASK);
+	memcpy(buf + 16, &w, 4);
+	w = cpu_to_le32(para_num);
+	memcpy(buf + 20, &w, 4);
+
+	ret = ccif_rb_write_pkt(s, 1U, buf, off);
+	kfree(buf);
+	if (!ret)
+		s->rpc_reply_cnt++;
+	return ret;
+}
+
+static s32 md1_lookup_rmx3171_eint_attr(const char *name, u32 attr_type,
+					u32 *out_val)
+{
+	/* Stock RMX3171 dtbo values proven in re-transport report §3.4 */
+	static const u32 sim1_attrs[7] = { 0, 1, 0, 0, 0, 0, 1 };
+	static const u32 sim2_attrs[7] = { 1, 1, 0, 0, 0, 0, 2 };
+
+	if (attr_type > 6U)
+		return -12;
+
+	if (!strcmp(name, "MD1_SIM1_HOT_PLUG_EINT")) {
+		*out_val = sim1_attrs[attr_type];
+		return 0;
+	}
+	if (!strcmp(name, "MD1_SIM2_HOT_PLUG_EINT")) {
+		*out_val = sim2_attrs[attr_type];
+		return 0;
+	}
+	return -11;
+}
+
+static s32 md1_lookup_rmx3171_drdi_gpio(const char *name)
+{
+	static const struct {
+		const char *name;
+		s32 pin;
+	} map[] = {
+		{ "GPIO_FDD_Band_Support_Detection_1", 40 },
+		{ "GPIO_FDD_Band_Support_Detection_2", 92 },
+		{ "GPIO_FDD_Band_Support_Detection_3", 42 },
+		{ "GPIO_FDD_Band_Support_Detection_4", 179 },
+		{ "GPIO_FDD_Band_Support_Detection_5", 33 },
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(map); i++) {
+		if (!strcmp(name, map[i].name))
+			return map[i].pin;
+	}
+	return -1;
+}
+
+static void md1_handle_rpc_pkt(struct rmx3171_md1_session *s, const u8 *pkt,
+			       u32 pkt_len)
+{
+	struct ccci_header hdr;
+	struct rpc_tlv_view in[CCCI_RPC_MAX_PARAS] = {};
+	struct rpc_tlv_view out[3] = {};
+	u32 op_id, para_num, off, i;
+	u32 rpc_index;
+	__le32 r0 = 0, r1 = 0, r2 = 0;
+	int ret;
+
+	if (pkt_len < sizeof(hdr) + 8U) {
+		dev_warn(s->dev, "%s: RPC short packet len=%u\n", s->tag, pkt_len);
+		return;
+	}
+
+	memcpy(&hdr, pkt, sizeof(hdr));
+	rpc_index = le32_to_cpu(hdr.reserved);
+	op_id = get_unaligned_le32(pkt + 16);
+	para_num = get_unaligned_le32(pkt + 20);
+	s->rpc_req_cnt++;
+
+	if (para_num > CCCI_RPC_MAX_PARAS) {
+		dev_warn(s->dev, "%s: RPC op=0x%04x bad para_num=%u\n",
+			 s->tag, op_id, para_num);
+		r0 = cpu_to_le32((u32)-1);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		rpc_send_reply(s, rpc_index, op_id, 1, out);
+		return;
+	}
+
+	off = 24U;
+	for (i = 0; i < para_num; i++) {
+		u32 plen, aligned;
+
+		if (off + 4U > pkt_len)
+			break;
+		plen = get_unaligned_le32(pkt + off);
+		off += 4U;
+		aligned = ALIGN(plen, 4U);
+		if (off + plen > pkt_len)
+			break;
+		in[i].len = plen;
+		in[i].data = pkt + off;
+		off += aligned;
+	}
+
+	switch (op_id) {
+	case 0x4005: { /* IPC_RPC_GET_EINT_ATTR_OP */
+		char ename[48] = {};
+		u32 attr_type = 0, val = 0;
+		s32 rc = -2;
+
+		if (para_num >= 3 && in[0].data && in[2].data && in[2].len >= 4) {
+			u32 clen = min_t(u32, in[0].len, sizeof(ename) - 1);
+
+			memcpy(ename, in[0].data, clen);
+			attr_type = get_unaligned_le32(in[2].data);
+			rc = md1_lookup_rmx3171_eint_attr(ename, attr_type,
+							  &val);
+		}
+		dev_info(s->dev, "%s: RPC 0x4005 EINT name='%s' attr=%u -> rc=%d val=%u\n",
+			 s->tag, ename, attr_type, rc, val);
+		r0 = cpu_to_le32((u32)rc);
+		r1 = cpu_to_le32(rc == 0 ? val : (u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&r1 };
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	}
+	case 0x4002: /* IPC_RPC_GET_GPIO_PIN_OP */
+		r0 = cpu_to_le32((u32)-5);
+		r1 = r0;
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&r1 };
+		dev_info(s->dev, "%s: RPC 0x4002 GET_GPIO_PIN -> -5\n", s->tag);
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	case 0x4003: /* IPC_RPC_GET_ADC_NUM_OP */
+		r0 = cpu_to_le32(2U);
+		r1 = r0;
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&r1 };
+		dev_info(s->dev, "%s: RPC 0x4003 GET_ADC_NUM -> 2\n", s->tag);
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	case 0x4004: /* Legacy RF clk buf */
+		r0 = cpu_to_le32((u32)-5);
+		r1 = r0;
+		r2 = r0;
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&r1 };
+		out[2] = (struct rpc_tlv_view){ 4, (const u8 *)&r2 };
+		dev_info(s->dev, "%s: RPC 0x4004 -> -5\n", s->tag);
+		ret = rpc_send_reply(s, rpc_index, op_id, 3, out);
+		break;
+	case 0x4006: /* IPC_RPC_GET_GPIO_VAL_OP */
+	case 0x4007: /* IPC_RPC_GET_ADC_VAL_OP */
+	case 0x400d: /* IPC_RPC_CCMNI_REMAP */
+		r0 = cpu_to_le32(0);
+		r1 = cpu_to_le32(0);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&r1 };
+		dev_info(s->dev, "%s: RPC 0x%04x -> 0\n", s->tag, op_id);
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	case 0x4009: { /* IPC_RPC_GET_GPIO_ADC_OP (v1=157B->32B, v2=425B->88B) */
+		u8 rsp[88];
+		u32 rsp_len = 88U;
+
+		memset(rsp, 0x0f, sizeof(rsp));
+		if (para_num >= 1 && in[0].data && in[0].len == 0x1a9U) {
+			u16 req_mask = get_unaligned_le16(in[0].data + 0);
+			u16 valid_mask = get_unaligned_le16(in[0].data + 2);
+
+			for (i = 0; i < 10; i++) {
+				if (valid_mask & BIT(i)) {
+					char gname[35] = {};
+					s32 pin;
+
+					memcpy(gname, in[0].data + 4 + i * 34, 34);
+					pin = md1_lookup_rmx3171_drdi_gpio(gname);
+					if (req_mask & BIT(0))
+						put_unaligned_le32(pin >= 0 ? (u32)pin : 0U,
+								   rsp + i * 4);
+					/* Modem checks gpio_val[i] < 0xffff (must NOT leave 0x0f0f0f0f!) */
+					if (req_mask & BIT(1))
+						put_unaligned_le32(0U,
+								   rsp + 0x28 + i * 4);
+				}
+			}
+			if (req_mask & BIT(4))
+				put_unaligned_le32(2U, rsp + 0x50);
+			if (req_mask & BIT(5))
+				put_unaligned_le32(0U, rsp + 0x54);
+			dev_info(s->dev, "%s: RPC 0x4009 DRDI v2 req_mask=0x%04x valid=0x%04x -> 88B\n",
+				 s->tag, req_mask, valid_mask);
+		} else if (para_num >= 1 && in[0].data && in[0].len == 0x9dU) {
+			u8 req_mask = in[0].data[0];
+			u8 valid_mask = in[0].data[1];
+
+			rsp_len = 32U;
+			for (i = 0; i < 3; i++) {
+				if (valid_mask & BIT(i)) {
+					if (req_mask & BIT(0))
+						put_unaligned_le32(0U, rsp + i * 4);
+					if (req_mask & BIT(1))
+						put_unaligned_le32(0U, rsp + 0x0c + i * 4);
+				}
+			}
+			if (req_mask & BIT(4))
+				put_unaligned_le32(2U, rsp + 0x18);
+			if (req_mask & BIT(5))
+				put_unaligned_le32(0U, rsp + 0x1c);
+			dev_info(s->dev, "%s: RPC 0x4009 DRDI v1 req_mask=0x%02x valid=0x%02x -> 32B\n",
+				 s->tag, req_mask, valid_mask);
+		} else {
+			dev_info(s->dev, "%s: RPC 0x4009 unexpected len=%u -> 88B\n",
+				 s->tag, in[0].len);
+		}
+		r0 = cpu_to_le32(0);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ rsp_len, rsp };
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	}
+	case 0x400e: { /* IPC_RPC_GET_DTSI_VAL_OP (stock fills 68B with 0x0f when absent) */
+		u8 rsp[68];
+		char pname[65] = {};
+
+		memset(rsp, 0x0f, sizeof(rsp));
+		if (para_num >= 1 && in[0].data && in[0].len > 2)
+			memcpy(pname, in[0].data + 2,
+			       min_t(u32, in[0].len - 2, sizeof(pname) - 1));
+		dev_info(s->dev, "%s: RPC 0x400e GET_DTSI prop='%s' -> 68B(0x0f)\n",
+			 s->tag, pname);
+		r0 = cpu_to_le32(0);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ sizeof(rsp), rsp };
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	}
+	case 0x400f: { /* CRITICAL PRE-HS2: IPC_RPC_QUERY_AP_SYS_PROPERTY (nvram_init) */
+		char prop[64] = {};
+		static const u8 empty_str[1] = { '\0' };
+
+		if (para_num >= 1 && in[0].data)
+			memcpy(prop, in[0].data,
+			       min_t(u32, in[0].len, sizeof(prop) - 1));
+		dev_info(s->dev, "%s: RPC 0x400f SYS_PROP '%s' -> \"\" (rc=0)\n",
+			 s->tag, prop);
+		r0 = cpu_to_le32(0);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 1, empty_str };
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	}
+	case 0x4321: /* IPC_RPC_IT_OP */
+		r0 = cpu_to_le32(1U);
+		r1 = cpu_to_le32(0xa5a5U);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&r1 };
+		ret = rpc_send_reply(s, rpc_index, op_id, 2, out);
+		break;
+	default:
+		dev_warn(s->dev, "%s: RPC unknown op=0x%04x para_num=%u -> -1\n",
+			 s->tag, op_id, para_num);
+		r0 = cpu_to_le32((u32)-1);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&r0 };
+		ret = rpc_send_reply(s, rpc_index, op_id, 1, out);
+		break;
+	}
+
+	if (ret)
+		dev_warn(s->dev, "%s: RPC op=0x%04x reply tx failed: %d\n",
+			 s->tag, op_id, ret);
+}
+
+/* --- Ephemeral In-RAM Shadow CCCI_FS Stub (CCIF0 Q4, RX=14 -> TX=15, ZERO eMMC) --- */
+
+static struct shadow_fs_state *shadow_fs_alloc(void)
+{
+	struct shadow_fs_state *fs;
+	u32 p;
+
+	fs = kvzalloc(sizeof(*fs), GFP_KERNEL);
+	if (!fs)
+		return NULL;
+
+	fs->tx_stream = kvmalloc(CCCI_FS_MAX_STREAM_LEN, GFP_KERNEL);
+	fs->tx_chunk = kmalloc(CCCI_FS_CHUNK_HDR_LEN + CCCI_FS_MAX_CHUNK_DATA,
+			       GFP_KERNEL);
+	if (!fs->tx_stream || !fs->tx_chunk)
+		goto err;
+
+	for (p = 0; p < CCCI_FS_MAX_PORTS; p++) {
+		fs->reasm[p].buf = kvmalloc(CCCI_FS_MAX_STREAM_LEN, GFP_KERNEL);
+		if (!fs->reasm[p].buf)
+			goto err;
+	}
+
+	/* Seed virtual Z:\ root directory in RAM only */
+	strscpy(fs->dirs[0], "Z:\\", SHADOW_FS_MAX_PATH);
+	fs->dir_used[0] = true;
+	return fs;
+
+err:
+	for (p = 0; p < CCCI_FS_MAX_PORTS; p++)
+		kvfree(fs->reasm[p].buf);
+	kfree(fs->tx_chunk);
+	kvfree(fs->tx_stream);
+	kvfree(fs);
+	return NULL;
+}
+
+static void shadow_fs_free(struct shadow_fs_state *fs)
+{
+	u32 i;
+
+	if (!fs)
+		return;
+
+	for (i = 0; i < SHADOW_FS_MAX_FILES; i++)
+		kvfree(fs->files[i].data);
+	for (i = 0; i < CCCI_FS_MAX_PORTS; i++)
+		kvfree(fs->reasm[i].buf);
+	kfree(fs->tx_chunk);
+	kvfree(fs->tx_stream);
+	kvfree(fs);
+}
+
+static void utf16le_to_ascii_path(const u8 *src, u32 src_bytes, char *dst,
+				  size_t dst_sz)
+{
+	size_t out = 0;
+	u32 i;
+
+	if (!dst_sz)
+		return;
+	if (!src || src_bytes < 2) {
+		dst[0] = '\0';
+		return;
+	}
+
+	for (i = 0; i + 1 < src_bytes && out + 1 < dst_sz; i += 2) {
+		u16 ch = (u16)src[i] | ((u16)src[i + 1] << 8);
+
+		if (ch == 0)
+			break;
+		if (ch == '/')
+			ch = '\\';
+		if (ch >= 0x20 && ch <= 0x7e)
+			dst[out++] = (char)ch;
+		else
+			dst[out++] = '?';
+	}
+	/* Strip trailing backslash unless drive root like "Z:\" */
+	while (out > 3 && dst[out - 1] == '\\')
+		out--;
+	dst[out] = '\0';
+}
+
+static int shadow_fs_find_dir(const struct shadow_fs_state *fs,
+			      const char *path)
+{
+	u32 i;
+
+	for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
+		if (fs->dir_used[i] && !strcasecmp(fs->dirs[i], path))
+			return (int)i;
+	}
+	return -1;
+}
+
+static int shadow_fs_find_file(const struct shadow_fs_state *fs,
+			       const char *path)
+{
+	u32 i;
+
+	for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+		if (fs->files[i].used && !strcasecmp(fs->files[i].path, path))
+			return (int)i;
+	}
+	return -1;
+}
+
+static int shadow_fs_create_file(struct shadow_fs_state *fs, const char *path)
+{
+	u32 i;
+
+	for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+		if (!fs->files[i].used) {
+			fs->files[i].used = true;
+			strscpy(fs->files[i].path, path, SHADOW_FS_MAX_PATH);
+			fs->files[i].data = NULL;
+			fs->files[i].size = 0;
+			fs->files[i].cap = 0;
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static void shadow_fs_delete_file_idx(struct shadow_fs_state *fs, int idx)
+{
+	u32 i;
+
+	if (idx < 0 || idx >= (int)SHADOW_FS_MAX_FILES || !fs->files[idx].used)
+		return;
+
+	if (fs->total_bytes >= fs->files[idx].cap)
+		fs->total_bytes -= fs->files[idx].cap;
+	else
+		fs->total_bytes = 0;
+	kvfree(fs->files[idx].data);
+	fs->files[idx].data = NULL;
+	fs->files[idx].size = 0;
+	fs->files[idx].cap = 0;
+	fs->files[idx].path[0] = '\0';
+	fs->files[idx].used = false;
+
+	for (i = 0; i < SHADOW_FS_MAX_FDS; i++) {
+		if (fs->fds[i].used && fs->fds[i].file_idx == idx)
+			fs->fds[i].used = false;
+	}
+}
+
+static int shadow_fs_send_reply(struct rmx3171_md1_session *s, u32 port_idx,
+				u32 req_op_id, u32 argc,
+				const struct rpc_tlv_view *tlvs)
+{
+	struct shadow_fs_state *fs = s->fs;
+	u32 stream_len = 0, sent = 0, i;
+	__le32 w;
+	int ret;
+
+	/*
+	 * Always write 4-byte argc (including argc=0 for 0x1017 ShutDown):
+	 * md1rom ccci_fs_get_buff() unconditionally compares *(u32*)(slot+20)
+	 * against expected_out_argc and asserts at ccci_fs.c:1260 on mismatch.
+	 */
+	w = cpu_to_le32(argc);
+	memcpy(fs->tx_stream, &w, 4);
+	stream_len = 4;
+
+	for (i = 0; i < argc; i++) {
+		u32 aligned = ALIGN(tlvs[i].len, 4U);
+
+		if (stream_len + 4U + aligned > CCCI_FS_MAX_STREAM_LEN)
+			return -EMSGSIZE;
+		w = cpu_to_le32(tlvs[i].len);
+		memcpy(fs->tx_stream + stream_len, &w, 4);
+		stream_len += 4;
+		if (tlvs[i].len && tlvs[i].data)
+			memcpy(fs->tx_stream + stream_len, tlvs[i].data,
+			       tlvs[i].len);
+		if (aligned > tlvs[i].len)
+			memset(fs->tx_stream + stream_len + tlvs[i].len, 0,
+			       aligned - tlvs[i].len);
+		stream_len += aligned;
+	}
+
+	/* Fragment into chunks of <= 3456 bytes, each prefixed with 20B hdr */
+	do {
+		u32 chunk_body = min(stream_len - sent, CCCI_FS_MAX_CHUNK_DATA);
+		bool more = (sent + chunk_body) < stream_len;
+		struct ccci_header hdr;
+		__le32 reply_op = cpu_to_le32(req_op_id | CCCI_FS_REPLY_MASK);
+
+		hdr.data[0] = cpu_to_le32(more ? CCCI_FS_MORE_CHUNKS_BIT : 0U);
+		hdr.data[1] = cpu_to_le32(chunk_body + CCCI_FS_CHUNK_HDR_LEN);
+		hdr.channel = cpu_to_le32(md1_encode_tx_ch_seq(s, CCCI_CH_FS_TX));
+		hdr.reserved = cpu_to_le32(port_idx);
+
+		memcpy(fs->tx_chunk, &hdr, sizeof(hdr));
+		memcpy(fs->tx_chunk + 16, &reply_op, 4);
+		if (chunk_body)
+			memcpy(fs->tx_chunk + CCCI_FS_CHUNK_HDR_LEN,
+			       fs->tx_stream + sent, chunk_body);
+
+		ret = ccif_rb_write_pkt(s, 4U, fs->tx_chunk,
+					chunk_body + CCCI_FS_CHUNK_HDR_LEN);
+		if (ret)
+			return ret;
+		sent += chunk_body;
+	} while (sent < stream_len);
+
+	fs->reply_cnt++;
+	return 0;
+}
+
+static void shadow_fs_dispatch(struct rmx3171_md1_session *s, u32 port_idx,
+			       u32 op_id, const u8 *stream, u32 stream_len)
+{
+	struct shadow_fs_state *fs = s->fs;
+	struct rpc_tlv_view in[6] = {};
+	struct rpc_tlv_view out[4] = {};
+	u32 argc = 0, off = 4, i;
+	char path1[SHADOW_FS_MAX_PATH] = {};
+	char path2[SHADOW_FS_MAX_PATH] = {};
+	__le32 w0 = 0, w1 = 0, w2 = 0;
+	int ret = 0;
+
+	bool verbose;
+
+	fs->req_cnt++;
+	verbose = (fs->req_cnt <= SHADOW_FS_VERBOSE_LOG_LIMIT);
+	if (fs->req_cnt == SHADOW_FS_VERBOSE_LOG_LIMIT + 1U)
+		dev_info(s->dev, "%s: FS routine logging capped after %u requests (errors/totals still logged)\n",
+			 s->tag, SHADOW_FS_VERBOSE_LOG_LIMIT);
+	if (stream_len >= 4)
+		argc = get_unaligned_le32(stream);
+	if (argc > ARRAY_SIZE(in))
+		argc = ARRAY_SIZE(in);
+
+	for (i = 0; i < argc; i++) {
+		u32 tlen, aligned;
+
+		if (off + 4U > stream_len)
+			break;
+		tlen = get_unaligned_le32(stream + off);
+		off += 4;
+		aligned = ALIGN(tlen, 4U);
+		if (off + tlen > stream_len)
+			break;
+		in[i].len = tlen;
+		in[i].data = stream + off;
+		off += aligned;
+	}
+
+	switch (op_id) {
+	case 0x1001: { /* MD_FS_Open: in=[path, flags], out=[fh_or_err] */
+		u32 flags = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			    get_unaligned_le32(in[1].data) : 0;
+		s32 fh = MD_FS_FILE_NOT_FOUND;
+		int fidx = -1;
+		bool open_dir = false;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if ((flags & MD_FS_OPEN_DIR) &&
+		    shadow_fs_find_dir(fs, path1) >= 0) {
+			open_dir = true;
+		} else {
+			fidx = shadow_fs_find_file(fs, path1);
+			if (fidx < 0 &&
+			    !(flags & MD_FS_OPEN_DIR) &&
+			    (flags & (MD_FS_OPEN_CREATE | MD_FS_OPEN_CREATE_ALWAYS))) {
+				fidx = shadow_fs_create_file(fs, path1);
+				if (fidx < 0)
+					fh = MD_FS_TOO_MANY_FILES;
+			}
+		}
+		if (open_dir || fidx >= 0) {
+			if (fidx >= 0 && (flags & MD_FS_OPEN_CREATE_ALWAYS))
+				fs->files[fidx].size = 0;
+			fh = MD_FS_TOO_MANY_FILES;
+			for (i = 0; i < SHADOW_FS_MAX_FDS; i++) {
+				if (!fs->fds[i].used) {
+					fs->fds[i].used = true;
+					fs->fds[i].file_idx = open_dir ? -1 : fidx;
+					fs->fds[i].pos = 0;
+					fs->fds[i].flags = flags;
+					fh = (s32)(i + 1U); /* positive handle > 0 */
+					break;
+				}
+			}
+		}
+		if (verbose || (fh < 0 && fh != MD_FS_FILE_NOT_FOUND))
+			dev_info(s->dev, "%s: FS 0x1001 Open(p=%u '%s' flags=0x%x) -> %d\n",
+				 s->tag, port_idx, path1, flags, fh);
+		w0 = cpu_to_le32((u32)fh);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1002: { /* MD_FS_Seek: in=[fh, off, whence], out=[pos_or_err] */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+		s32 soff = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			   (s32)get_unaligned_le32(in[1].data) : 0;
+		s32 whence = (argc >= 3 && in[2].data && in[2].len >= 4) ?
+			     (s32)get_unaligned_le32(in[2].data) : 0;
+		s32 res = MD_FS_INVALID_HANDLE;
+
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FDS &&
+		    fs->fds[fh - 1].used && fs->fds[fh - 1].file_idx >= 0) {
+			struct shadow_fs_fd *fd = &fs->fds[fh - 1];
+			struct shadow_fs_file *f = &fs->files[fd->file_idx];
+			s64 npos;
+
+			if (whence == 0)
+				npos = soff;
+			else if (whence == 1)
+				npos = (s64)fd->pos + soff;
+			else if (whence == 2)
+				npos = (s64)f->size + soff;
+			else
+				npos = -1;
+
+			if (npos < 0 || npos > SHADOW_FS_MAX_FILE_SIZE) {
+				res = MD_FS_PARAM_ERROR;
+			} else {
+				fd->pos = (u32)npos;
+				res = (s32)fd->pos;
+			}
+		}
+		w0 = cpu_to_le32((u32)res);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1003: { /* MD_FS_Read: in=[fh, len], out=[err, rlen, data] */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+		u32 rreq = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			   get_unaligned_le32(in[1].data) : 0;
+		s32 err = MD_FS_INVALID_HANDLE;
+		u32 rlen = 0;
+		const u8 *rdata = NULL;
+
+		if (rreq > 16384U)
+			rreq = 16384U;
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FDS &&
+		    fs->fds[fh - 1].used && fs->fds[fh - 1].file_idx >= 0) {
+			struct shadow_fs_fd *fd = &fs->fds[fh - 1];
+			struct shadow_fs_file *f = &fs->files[fd->file_idx];
+
+			err = MD_FS_NO_ERROR;
+			if (fd->pos < f->size && f->data) {
+				rlen = min(rreq, f->size - fd->pos);
+				rdata = f->data + fd->pos;
+				fd->pos += rlen;
+			}
+		}
+		w0 = cpu_to_le32((u32)err);
+		w1 = cpu_to_le32(rlen);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&w1 };
+		out[2] = (struct rpc_tlv_view){ rlen, rdata };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 3, out);
+		break;
+	}
+	case 0x1004: { /* MD_FS_Write (RAM shadow ONLY, ZERO eMMC!): in=[fh, data, len], out=[err, written] */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+		u32 wlen = (argc >= 3 && in[2].data && in[2].len >= 4) ?
+			   get_unaligned_le32(in[2].data) : in[1].len;
+		s32 err = MD_FS_INVALID_HANDLE;
+		u32 written = 0;
+
+		if (wlen > in[1].len)
+			wlen = in[1].len;
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FDS &&
+		    fs->fds[fh - 1].used && fs->fds[fh - 1].file_idx >= 0) {
+			struct shadow_fs_fd *fd = &fs->fds[fh - 1];
+			struct shadow_fs_file *f = &fs->files[fd->file_idx];
+			u64 end_pos = (u64)fd->pos + wlen;
+
+			if (end_pos > SHADOW_FS_MAX_FILE_SIZE) {
+				err = MD_FS_DISK_FULL;
+			} else {
+				if (end_pos > f->cap) {
+					u32 new_cap = ALIGN((u32)end_pos, 256U);
+					u32 delta = new_cap - f->cap;
+					u8 *nbuf;
+
+					if (fs->total_bytes + delta >
+					    SHADOW_FS_MAX_TOTAL_BYTES) {
+						err = MD_FS_DISK_FULL;
+						goto write_reply;
+					}
+					nbuf = kvzalloc(new_cap, GFP_KERNEL);
+					if (!nbuf) {
+						err = MD_FS_DISK_FULL;
+						goto write_reply;
+					}
+					if (f->data && f->size)
+						memcpy(nbuf, f->data, f->size);
+					kvfree(f->data);
+					f->data = nbuf;
+					f->cap = new_cap;
+					fs->total_bytes += delta;
+				}
+				if (wlen && in[1].data)
+					memcpy(f->data + fd->pos, in[1].data,
+					       wlen);
+				fd->pos = (u32)end_pos;
+				if (fd->pos > f->size)
+					f->size = fd->pos;
+				written = wlen;
+				err = MD_FS_NO_ERROR;
+			}
+		}
+write_reply:
+		if (err != MD_FS_NO_ERROR)
+			dev_warn(s->dev, "%s: FS 0x1004 Write(fh=%d len=%u) -> err=%d\n",
+				 s->tag, fh, wlen, err);
+		w0 = cpu_to_le32((u32)err);
+		w1 = cpu_to_le32(written);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&w1 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
+		break;
+	}
+	case 0x1005: { /* MD_FS_Close */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FDS)
+			fs->fds[fh - 1].used = false;
+		w0 = cpu_to_le32(MD_FS_NO_ERROR);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1007: { /* MD_FS_CreateDir */
+		s32 rc = MD_FS_NO_ERROR;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (shadow_fs_find_dir(fs, path1) < 0) {
+			rc = MD_FS_DISK_FULL;
+			for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
+				if (!fs->dir_used[i]) {
+					strscpy(fs->dirs[i], path1,
+						SHADOW_FS_MAX_PATH);
+					fs->dir_used[i] = true;
+					rc = MD_FS_NO_ERROR;
+					break;
+				}
+			}
+		}
+		if (verbose || rc != MD_FS_NO_ERROR)
+			dev_info(s->dev, "%s: FS 0x1007 CreateDir('%s') -> %d\n",
+				 s->tag, path1, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1008: { /* MD_FS_RemoveDir */
+		int didx;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		didx = shadow_fs_find_dir(fs, path1);
+		if (didx > 0)
+			fs->dir_used[didx] = false;
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x1008 RemoveDir('%s') -> 0\n",
+				 s->tag, path1);
+		w0 = cpu_to_le32(MD_FS_NO_ERROR);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1009: { /* MD_FS_GetFileSize: in=[fh], out=[err, size] */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+		s32 err = MD_FS_INVALID_HANDLE;
+		u32 fsz = 0;
+
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FDS &&
+		    fs->fds[fh - 1].used && fs->fds[fh - 1].file_idx >= 0) {
+			err = MD_FS_NO_ERROR;
+			fsz = fs->files[fs->fds[fh - 1].file_idx].size;
+		}
+		w0 = cpu_to_le32((u32)err);
+		w1 = cpu_to_le32(fsz);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&w1 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
+		break;
+	}
+	case 0x100b: /* MD_FS_Rename */
+	case 0x100c: { /* MD_FS_Move */
+		s32 rc = MD_FS_FILE_NOT_FOUND;
+		int fidx;
+
+		if (argc >= 2) {
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+			utf16le_to_ascii_path(in[1].data, in[1].len, path2,
+					      sizeof(path2));
+		}
+		fidx = shadow_fs_find_file(fs, path1);
+		if (fidx >= 0) {
+			int dst_idx = shadow_fs_find_file(fs, path2);
+
+			if (dst_idx >= 0 && dst_idx != fidx)
+				shadow_fs_delete_file_idx(fs, dst_idx);
+			strscpy(fs->files[fidx].path, path2, SHADOW_FS_MAX_PATH);
+			rc = MD_FS_NO_ERROR;
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x%04x '%s' -> '%s' rc=%d\n",
+				 s->tag, op_id, path1, path2, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x100e: { /* MD_FS_GetDiskInfo: out=[err(4B), FS_DiskInfo(84B)] */
+		u8 dinfo[84] = {};
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		/*
+		 * Exact FS_DiskInfo geometry offsets verified in md1rom
+		 * (nvram_init + nvram_get_disk_file_info + MD_FS_GetDiskInfo):
+		 *   +0x30 BytesPerSector=512, +0x34 SectorsPerCluster=8 -> 4096 B
+		 *   +0x38 TotalClusters=4096, +0x3c BadClusters=0,
+		 *   +0x40 FreeClusters=3072 -> 12 MiB free.
+		 */
+		put_unaligned_le32(512U, dinfo + 0x30);
+		put_unaligned_le32(8U, dinfo + 0x34);
+		put_unaligned_le32(4096U, dinfo + 0x38);
+		put_unaligned_le32(0U, dinfo + 0x3c);
+		put_unaligned_le32(3072U, dinfo + 0x40);
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x100e GetDiskInfo('%s') -> 0 (free=12MiB)\n",
+				 s->tag, path1);
+		w0 = cpu_to_le32(MD_FS_NO_ERROR);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ sizeof(dinfo), dinfo };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
+		break;
+	}
+	case 0x100f: /* MD_FS_Delete */
+	case 0x1018: { /* MD_FS_XDelete */
+		int fidx;
+		s32 rc = MD_FS_FILE_NOT_FOUND;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		fidx = shadow_fs_find_file(fs, path1);
+		if (fidx >= 0) {
+			shadow_fs_delete_file_idx(fs, fidx);
+			rc = MD_FS_NO_ERROR;
+		} else if (op_id == 0x1018) {
+			rc = MD_FS_NO_ERROR;
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x%04x Delete('%s') -> %d\n",
+				 s->tag, op_id, path1, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1010: { /* MD_FS_GetAttributes */
+		s32 rc = MD_FS_FILE_NOT_FOUND;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (shadow_fs_find_dir(fs, path1) >= 0)
+			rc = (s32)MD_FS_ATTR_DIR;
+		else if (shadow_fs_find_file(fs, path1) >= 0)
+			rc = (s32)MD_FS_ATTR_ARCHIVE;
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x1010 GetAttr('%s') -> %d\n",
+				 s->tag, path1, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1012: /* MD_FS_FindFirst: out=[fh_or_err(4B), dos(<=52B), name] */
+	case 0x1013: { /* MD_FS_FindNext */
+		if (op_id == 0x1012 && argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x%04x Find('%s') -> NO_MORE_FILES(-18)\n",
+				 s->tag, op_id, path1);
+		w0 = cpu_to_le32((u32)MD_FS_NO_MORE_FILES);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ 0, NULL };
+		out[2] = (struct rpc_tlv_view){ 0, NULL };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 3, out);
+		break;
+	}
+	case 0x1014: /* MD_FS_FindClose */
+	case 0x1016: /* MD_FS_UnlockAll */
+	case 0x101c: /* MD_FS_SetDiskFlag */
+	case 0x1021: /* MD_FS_Restore */
+		w0 = cpu_to_le32(MD_FS_NO_ERROR);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	case 0x1017: /* MD_FS_ShutDown: argc=0 word, 0 TLVs */
+		dev_info(s->dev, "%s: FS 0x1017 ShutDown\n", s->tag);
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 0, NULL);
+		break;
+	case 0x101a: /* MD_FS_GetDrive -> 'Z' (0x5a) */
+		w0 = cpu_to_le32((u32)'Z');
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x101a GetDrive -> 'Z'\n", s->tag);
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	case 0x101b: /* MD_FS_GetClusterSize -> 4096 */
+		w0 = cpu_to_le32(4096U);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x101b GetClusterSize -> 4096\n", s->tag);
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	case 0x1022: { /* MD_FS_CMPT_Read: strictly argc=4, tlv[0]=8B {op_flag, fs_ret} */
+		__le32 t0[2];
+		u32 op_flag = 0, done_flag = 0, fsize = 0, rbytes = 0;
+		s32 fs_ret = MD_FS_FILE_NOT_FOUND;
+		const u8 *rdata = NULL;
+		int fidx;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (argc >= 2 && in[1].data && in[1].len >= 40)
+			op_flag = get_unaligned_le32(in[1].data + 0);
+
+		fidx = shadow_fs_find_file(fs, path1);
+		if (fidx >= 0 && argc >= 2 && in[1].data && in[1].len >= 40) {
+			struct shadow_fs_file *f = &fs->files[fidx];
+			s32 seek_off = (s32)get_unaligned_le32(in[1].data + 20);
+			s32 seek_wh = (s32)get_unaligned_le32(in[1].data + 24);
+			u32 req_len = get_unaligned_le32(in[1].data + 32);
+			u32 cur_pos = 0;
+
+			if (req_len > 16384U)
+				req_len = 16384U;
+
+			fs_ret = MD_FS_NO_ERROR;
+			if (op_flag & MD_FS_CMPT_OP_OPEN)
+				done_flag |= MD_FS_CMPT_OP_OPEN;
+			if (op_flag & MD_FS_CMPT_OP_GETFILESIZE) {
+				fsize = f->size;
+				done_flag |= MD_FS_CMPT_OP_GETFILESIZE;
+			}
+			if (op_flag & MD_FS_CMPT_OP_SEEK) {
+				s64 np = (seek_wh == 2) ? (s64)f->size + seek_off :
+					 (s64)seek_off;
+				if (np < 0)
+					np = 0;
+				cur_pos = (u32)min_t(s64, np, f->size);
+				done_flag |= MD_FS_CMPT_OP_SEEK;
+			}
+			if (op_flag & MD_FS_CMPT_OP_READ) {
+				if (cur_pos < f->size && f->data) {
+					rbytes = min(req_len, f->size - cur_pos);
+					rdata = f->data + cur_pos;
+				}
+				done_flag |= MD_FS_CMPT_OP_READ;
+			}
+			if (op_flag & MD_FS_CMPT_OP_CLOSE)
+				done_flag |= MD_FS_CMPT_OP_CLOSE;
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x1022 CMPT_Read('%s' op=0x%x) -> done=0x%x rc=%d fsz=%u rbytes=%u\n",
+				 s->tag, path1, op_flag, done_flag, fs_ret,
+				 fsize, rbytes);
+		t0[0] = cpu_to_le32(done_flag);
+		t0[1] = cpu_to_le32((u32)fs_ret);
+		w1 = cpu_to_le32(fsize);
+		w2 = cpu_to_le32(rbytes);
+		out[0] = (struct rpc_tlv_view){ 8, (const u8 *)t0 };
+		out[1] = (struct rpc_tlv_view){
+			(done_flag & MD_FS_CMPT_OP_GETFILESIZE) ? 4U : 0U,
+			(const u8 *)&w1
+		};
+		out[2] = (struct rpc_tlv_view){
+			(done_flag & MD_FS_CMPT_OP_READ) ? 4U : 0U,
+			(const u8 *)&w2
+		};
+		out[3] = (struct rpc_tlv_view){
+			(done_flag & MD_FS_CMPT_OP_READ) ? rbytes : 0U,
+			rdata
+		};
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 4, out);
+		break;
+	}
+	default:
+		dev_warn(s->dev, "%s: FS unknown op=0x%04x argc=%u -> -1\n",
+			 s->tag, op_id, argc);
+		w0 = cpu_to_le32((u32)MD_FS_ERROR_RESERVED);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+
+	if (ret)
+		dev_warn(s->dev, "%s: FS op=0x%04x reply tx failed: %d\n",
+			 s->tag, op_id, ret);
+}
+
+static void md1_handle_fs_chunk(struct rmx3171_md1_session *s, const u8 *pkt,
+				u32 pkt_len)
+{
+	struct ccci_header hdr;
+	struct shadow_fs_reasm *ra;
+	u32 d0, d1, port_idx, op_id, body_len;
+
+	if (!s->fs || pkt_len < CCCI_FS_CHUNK_HDR_LEN) {
+		dev_warn(s->dev, "%s: FS short chunk len=%u\n", s->tag, pkt_len);
+		return;
+	}
+
+	memcpy(&hdr, pkt, sizeof(hdr));
+	d0 = le32_to_cpu(hdr.data[0]);
+	d1 = le32_to_cpu(hdr.data[1]);
+	port_idx = le32_to_cpu(hdr.reserved);
+	op_id = get_unaligned_le32(pkt + 16);
+
+	if (port_idx >= CCCI_FS_MAX_PORTS) {
+		dev_warn(s->dev, "%s: FS bad port_idx=%u op=0x%04x\n",
+			 s->tag, port_idx, op_id);
+		return;
+	}
+
+	body_len = (d1 >= CCCI_FS_CHUNK_HDR_LEN && d1 <= pkt_len) ?
+		   (d1 - CCCI_FS_CHUNK_HDR_LEN) :
+		   (pkt_len - CCCI_FS_CHUNK_HDR_LEN);
+	ra = &s->fs->reasm[port_idx];
+
+	if (!ra->active) {
+		ra->active = true;
+		ra->fs_op_id = op_id;
+		ra->len = 0;
+	}
+
+	if (ra->len + body_len > CCCI_FS_MAX_STREAM_LEN) {
+		dev_warn(s->dev, "%s: FS port=%u stream overflow (%u + %u)\n",
+			 s->tag, port_idx, ra->len, body_len);
+		ra->active = false;
+		ra->len = 0;
+		return;
+	}
+
+	if (body_len)
+		memcpy(ra->buf + ra->len, pkt + CCCI_FS_CHUNK_HDR_LEN, body_len);
+	ra->len += body_len;
+
+	if (!(d0 & CCCI_FS_MORE_CHUNKS_BIT)) {
+		u32 total = ra->len;
+		u32 final_op = ra->fs_op_id;
+
+		ra->active = false;
+		ra->len = 0;
+		shadow_fs_dispatch(s, port_idx, final_op, ra->buf, total);
+	}
+}
+
+static void md1_drain_ringq(struct rmx3171_md1_session *s, u32 q, u8 *pkt_buf,
+			    size_t pkt_buf_sz)
+{
+	int dlen;
+	u32 budget = 64;
+
+	if (q >= CCIF_RINGQ_COUNT || !s->rb_norm[q])
+		return;
+
+	while (budget--) {
+		dlen = ccif_rb_readable(s->rb_norm[q]);
+		if (dlen == 0)
+			break;
+		if (dlen < 0) {
+			dev_warn(s->dev, "%s: ringbuf Q%u readable err=%d\n",
+				 s->tag, q, dlen);
+			break;
+		}
+		if ((size_t)dlen > pkt_buf_sz) {
+			struct ccci_ringbuf *rb = s->rb_norm[q];
+			u32 len = le32_to_cpu(READ_ONCE(rb->rx_control.length));
+			u32 r = le32_to_cpu(READ_ONCE(rb->rx_control.read));
+			u32 pkg_len = ((u32)dlen + 0x17U) & ~7U;
+
+			dev_warn(s->dev, "%s: ringbuf Q%u pkt too large (%d > %zu); skipping\n",
+				 s->tag, q, dlen, pkt_buf_sz);
+			WRITE_ONCE(rb->rx_control.read,
+				   cpu_to_le32((r + pkg_len) % len));
+			mb();
+			continue;
+		}
+
+		ccif_rb_read_and_advance(s->rb_norm[q], pkt_buf, (u32)dlen);
+
+		if (dlen >= (int)sizeof(struct ccci_header)) {
+			struct ccci_header hdr;
+			u32 w2;
+			u16 ch, seq;
+
+			memcpy(&hdr, pkt_buf, sizeof(hdr));
+			w2 = le32_to_cpu(hdr.channel);
+			ch = w2 & 0xffffU;
+			seq = (w2 >> 16) & 0x7fffU;
+
+			if (ch == CCCI_CH_RPC_RX) {
+				md1_handle_rpc_pkt(s, pkt_buf, (u32)dlen);
+			} else if (ch == CCCI_CH_FS_RX) {
+				md1_handle_fs_chunk(s, pkt_buf, (u32)dlen);
+			} else {
+				s->other_rx_cnt++;
+				dev_info(s->dev, "%s: Q%u RX ch=%u seq=%u len=%d d0=0x%08x d1=0x%08x rsv=0x%08x\n",
+					 s->tag, q, ch, seq, dlen,
+					 le32_to_cpu(hdr.data[0]),
+					 le32_to_cpu(hdr.data[1]),
+					 le32_to_cpu(hdr.reserved));
+			}
+		}
+	}
+}
+
+/* =========================================================================
+ * Shared MD1 Bring-Up & Teardown Session Helpers (Stages 5 & 6)
+ * Uses explicit non-devm clk_bulk_get/put inside heap-allocated session to
+ * eliminate the Step 2 devm_clk_bulk_release() stack-UAF Oops on rmmod.
+ * =========================================================================
+ */
+
+static void md1_session_teardown(struct rmx3171_md1_session *s,
+				 bool disable_pm_runtime)
+{
+	u32 pwr_sta = 0, pwr_sta2 = 0, val = 0;
+	int put_ret;
+
+	if (!s)
+		return;
+
+	if (s->irq_md_wdt_req) {
+		free_irq(s->irq_md_wdt, s->ctx);
+		s->irq_md_wdt_req = false;
+	}
+	if (s->irq_ccif0_ex_req) {
+		free_irq(s->irq_ccif0_ex, s->ctx);
+		s->irq_ccif0_ex_req = false;
+	}
+	if (s->irq_ccif0_req) {
+		free_irq(s->irq_ccif0, s->ctx);
+		s->irq_ccif0_req = false;
+	}
+
+	if (s->md1_powered) {
+		put_ret = pm_runtime_put_sync(s->dev);
+		regmap_read(s->scpsys, SPM_PWR_STATUS, &pwr_sta);
+		regmap_read(s->scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
+		dev_info(s->dev, "%s: teardown MD1 PD put_sync ret=%d suspended=%d pwr_sta=(0x%08x,0x%08x) md1_off=%u\n",
+			 s->tag, put_ret, pm_runtime_status_suspended(s->dev),
+			 pwr_sta, pwr_sta2,
+			 !((pwr_sta | pwr_sta2) & BIT(0)));
+		if (put_ret || ((pwr_sta | pwr_sta2) & BIT(0)))
+			dev_warn(s->dev, "%s: MD1 PD did not reach off-0 cleanly; cold reboot recommended\n",
+				 s->tag);
+		regmap_update_bits(s->infracfg, INFRA_AO_MD_SRCCLKENA, 0xffU, 0x0U);
+		regmap_clear_bits(s->infracfg, INFRA_AP2MD_DUMMY_REG,
+				  INFRA_AP2MD_DUMMY_BIT);
+		s->md1_powered = false;
+	}
+
+	if (s->clks_enabled) {
+		p1b_s2_reset_ccif0_hw(s->rst_ccif, s->ap_ccif0, s->md_ccif0,
+				      false);
+		clk_bulk_disable_unprepare(ARRAY_SIZE(md1_clk_names), s->clks);
+		s->clks_enabled = false;
+	}
+
+	if (s->clks_acquired) {
+		clk_bulk_put(ARRAY_SIZE(md1_clk_names), s->clks);
+		s->clks_acquired = false;
+	}
+
+	if (s->vmodem_enabled) {
+		regulator_disable(s->vmodem);
+		s->vmodem_enabled = false;
+	}
+
+	if (s->topckgen_cleared) {
+		regmap_update_bits(s->topckgen, TOPCKGEN_CLK_MODE,
+				   BIT(8) | BIT(9), s->topckgen_orig);
+		regmap_read(s->topckgen, TOPCKGEN_CLK_MODE, &val);
+		dev_info(s->dev, "%s: restored TOPCKGEN[0x0]=0x%08x\n",
+			 s->tag, val);
+		s->topckgen_cleared = false;
+	}
+
+	shadow_fs_free(s->fs);
+	s->fs = NULL;
+
+	kfree(s->sram_snap);
+	s->sram_snap = NULL;
+	kfree(s->ctx);
+	s->ctx = NULL;
+
+	if (s->smem_nc) {
+		memunmap(s->smem_nc);
+		s->smem_nc = NULL;
+	}
+	if (s->cen_emi) {
+		iounmap(s->cen_emi);
+		s->cen_emi = NULL;
+	}
+	if (s->md1_cfg) {
+		iounmap(s->md1_cfg);
+		s->md1_cfg = NULL;
+	}
+	if (s->pmic_pdev) {
+		put_device(&s->pmic_pdev->dev);
+		s->pmic_pdev = NULL;
+	}
+
+	if (disable_pm_runtime && s->pm_enabled) {
+		pm_runtime_disable(s->dev);
+		s->pm_enabled = false;
+	}
+}
+
+static int md1_session_prepare_and_preflight(struct rmx3171_md1_session *s,
+					     bool init_ringbufs)
+{
+	struct device *dev = s->dev;
 	struct device_node *np = dev->of_node;
 	struct device_node *mem_np = NULL, *pmic_np = NULL;
-	struct platform_device *pmic_pdev = NULL;
-	struct clk_bulk_data clks[ARRAY_SIZE(clk_names)];
-	struct reset_control *rst_cldma_ao, *rst_cldma_pd, *rst_ccif;
-	struct regmap *infracfg, *topckgen, *apmixed, *scpsys, *pmic_rm = NULL;
-	struct regulator *vmodem = NULL;
-	void __iomem *cldma_ao, *cldma_pd, *ap_ccif0, *md_ccif0;
-	void __iomem *md1_cfg = NULL, *cen_emi = NULL;
-	void __iomem *md_pll = NULL, *md_clksw = NULL;
-	void __iomem *md_rgu = NULL, *md_boot_page = NULL;
-	void *smem_nc = NULL;
 	struct resource smem_res;
-	struct p1b_s2_ctx *ctx = NULL;
-	u32 *sram_snap = NULL;
-	int irq_ccif0, irq_ccif0_ex, irq_md_wdt;
-	bool irq_ccif0_req = false, irq_ccif0_ex_req = false, irq_md_wdt_req = false;
-	bool clks_enabled = false, vmodem_enabled = false;
-	bool topckgen_cleared = false, md1_powered = false, md_let_go_done = false;
-	bool hs1_received = false, early_fault = false;
-	u32 val = 0, bank4_map0 = 0, lock_val = 0, topckgen_orig = 0, dcxo_cw23 = 0;
+	u32 lock_val = 0, bank4_map0 = 0, pwr_sta = 0, pwr_sta2 = 0;
 	u32 r24_sa = 0, r24_ea = 0, r24_apc0 = 0;
 	u64 r24_start, r24_end;
-	u32 stats0 = 0, stats1 = 0, prev_s0 = 0xffffffffU, prev_s1 = 0xffffffffU;
-	u32 pwr_sta = 0, pwr_sta2 = 0, md1_pwr_con = 0, r13 = 0, mdsrc = 0;
-	unsigned int timeout_ms = clamp(p1b_s2_timeout_ms, P1B_S2_HS1_MIN_MS,
-					P1B_S2_HS1_MAX_MS);
-	unsigned long start_jiffies = 0, deadline;
+	u32 stats0 = 0, stats1 = 0;
 	u32 i;
-	int ret = 0, put_ret;
-
-	dev_info(dev, "=== Stage 5: Phase 1B Step 2 MD1 bring-up & AP_CCIF0 HS1 (SIM-less, timeout=%u ms) ===\n",
-		 timeout_ms);
+	int ret;
 
 	/*
 	 * platform_probe() calls dev_pm_domain_attach(..., PD_FLAG_ATTACH_POWER_ON).
@@ -1242,311 +3451,322 @@ static int run_stage5_p1b_s2(struct platform_device *pdev)
 	 * SMEM, CCIF0, and CLDMA resets run with md1 OFF (exact stock order).
 	 */
 	pm_runtime_enable(dev);
+	s->pm_enabled = true;
+
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
-		dev_err(dev, "p1b_s2: initial pm_runtime_resume_and_get failed: %d\n", ret);
-		pm_runtime_disable(dev);
+		dev_err(dev, "%s: initial pm_runtime_resume_and_get failed: %d\n",
+			s->tag, ret);
 		return ret;
 	}
 	ret = pm_runtime_put_sync(dev);
-	dev_info(dev, "p1b_s2: pre-flight MD1 PD cycled off (ret=%d suspended=%d)\n",
-		 ret, pm_runtime_status_suspended(dev));
-	if (ret) {
-		pm_runtime_disable(dev);
+	dev_info(dev, "%s: pre-flight MD1 PD cycled off (ret=%d suspended=%d)\n",
+		 s->tag, ret, pm_runtime_status_suspended(dev));
+	if (ret)
+		return ret;
+
+	/* Acquire MMIO regions from DT */
+	s->cldma_ao = devm_platform_ioremap_resource_byname(s->pdev, "cldma-ao");
+	if (IS_ERR(s->cldma_ao))
+		return PTR_ERR(s->cldma_ao);
+	s->cldma_pd = devm_platform_ioremap_resource_byname(s->pdev, "cldma-pd");
+	if (IS_ERR(s->cldma_pd))
+		return PTR_ERR(s->cldma_pd);
+	s->ap_ccif0 = devm_platform_ioremap_resource_byname(s->pdev, "ap-ccif0");
+	if (IS_ERR(s->ap_ccif0))
+		return PTR_ERR(s->ap_ccif0);
+	s->md_ccif0 = devm_platform_ioremap_resource_byname(s->pdev, "md-ccif0");
+	if (IS_ERR(s->md_ccif0))
+		return PTR_ERR(s->md_ccif0);
+
+	/* Acquire syscons */
+	s->infracfg = syscon_regmap_lookup_by_phandle(np, "mediatek,infracfg");
+	if (IS_ERR(s->infracfg)) {
+		ret = PTR_ERR(s->infracfg);
+		dev_err(dev, "%s: infracfg lookup failed: %d\n", s->tag, ret);
+		return ret;
+	}
+	s->topckgen = syscon_regmap_lookup_by_phandle(np, "mediatek,topckgen");
+	if (IS_ERR(s->topckgen)) {
+		ret = PTR_ERR(s->topckgen);
+		dev_err(dev, "%s: topckgen lookup failed: %d\n", s->tag, ret);
+		return ret;
+	}
+	s->apmixed = syscon_regmap_lookup_by_phandle(np, "mediatek,apmixedsys");
+	if (IS_ERR(s->apmixed)) {
+		ret = PTR_ERR(s->apmixed);
+		dev_err(dev, "%s: apmixedsys lookup failed: %d\n", s->tag, ret);
+		return ret;
+	}
+	s->scpsys = syscon_regmap_lookup_by_phandle(np, "mediatek,scpsys");
+	if (IS_ERR(s->scpsys)) {
+		ret = PTR_ERR(s->scpsys);
+		dev_err(dev, "%s: scpsys lookup failed: %d\n", s->tag, ret);
 		return ret;
 	}
 
-	/* Acquire MMIO regions from DT */
-	cldma_ao = devm_platform_ioremap_resource_byname(pdev, "cldma-ao");
-	if (IS_ERR(cldma_ao)) {
-		ret = PTR_ERR(cldma_ao);
-		goto err_pm_disable;
-	}
-	cldma_pd = devm_platform_ioremap_resource_byname(pdev, "cldma-pd");
-	if (IS_ERR(cldma_pd)) {
-		ret = PTR_ERR(cldma_pd);
-		goto err_pm_disable;
-	}
-	ap_ccif0 = devm_platform_ioremap_resource_byname(pdev, "ap-ccif0");
-	if (IS_ERR(ap_ccif0)) {
-		ret = PTR_ERR(ap_ccif0);
-		goto err_pm_disable;
-	}
-	md_ccif0 = devm_platform_ioremap_resource_byname(pdev, "md-ccif0");
-	if (IS_ERR(md_ccif0)) {
-		ret = PTR_ERR(md_ccif0);
-		goto err_pm_disable;
-	}
-
-	/* Acquire syscons */
-	infracfg = syscon_regmap_lookup_by_phandle(np, "mediatek,infracfg");
-	if (IS_ERR(infracfg)) {
-		ret = PTR_ERR(infracfg);
-		dev_err(dev, "p1b_s2: infracfg lookup failed: %d\n", ret);
-		goto err_pm_disable;
-	}
-	topckgen = syscon_regmap_lookup_by_phandle(np, "mediatek,topckgen");
-	if (IS_ERR(topckgen)) {
-		ret = PTR_ERR(topckgen);
-		dev_err(dev, "p1b_s2: topckgen lookup failed: %d\n", ret);
-		goto err_pm_disable;
-	}
-	apmixed = syscon_regmap_lookup_by_phandle(np, "mediatek,apmixedsys");
-	if (IS_ERR(apmixed)) {
-		ret = PTR_ERR(apmixed);
-		dev_err(dev, "p1b_s2: apmixedsys lookup failed: %d\n", ret);
-		goto err_pm_disable;
-	}
-	scpsys = syscon_regmap_lookup_by_phandle(np, "mediatek,scpsys");
-	if (IS_ERR(scpsys)) {
-		ret = PTR_ERR(scpsys);
-		dev_err(dev, "p1b_s2: scpsys lookup failed: %d\n", ret);
-		goto err_pm_disable;
-	}
-
-	/* Optional PMIC regmap for DCXO_CW23 verification */
+	/* Optional PMIC regmap for DCXO_CW23 and RTC_SPAR0 (32K crystal) */
 	pmic_np = of_parse_phandle(np, "mediatek,pmic", 0);
 	if (pmic_np) {
-		pmic_pdev = of_find_device_by_node(pmic_np);
+		s->pmic_pdev = of_find_device_by_node(pmic_np);
 		of_node_put(pmic_np);
-		if (pmic_pdev) {
-			pmic_rm = dev_get_regmap(&pmic_pdev->dev, NULL);
-			if (!pmic_rm && pmic_pdev->dev.parent)
-				pmic_rm = dev_get_regmap(pmic_pdev->dev.parent, NULL);
+		if (s->pmic_pdev) {
+			s->pmic_rm = dev_get_regmap(&s->pmic_pdev->dev, NULL);
+			if (!s->pmic_rm && s->pmic_pdev->dev.parent)
+				s->pmic_rm = dev_get_regmap(s->pmic_pdev->dev.parent,
+							    NULL);
 		}
 	}
 
-	/* Clocks, resets, regulator, IRQs */
-	for (i = 0; i < ARRAY_SIZE(clk_names); i++)
-		clks[i].id = clk_names[i];
-	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(clk_names), clks);
+	/* Non-devm clk_bulk_get/put: avoids devm_clk_bulk_release() UAF on rmmod */
+	for (i = 0; i < ARRAY_SIZE(md1_clk_names); i++)
+		s->clks[i].id = md1_clk_names[i];
+	ret = clk_bulk_get(dev, ARRAY_SIZE(md1_clk_names), s->clks);
 	if (ret) {
-		dev_err(dev, "p1b_s2: clk_bulk_get failed: %d\n", ret);
-		goto cleanup;
+		dev_err(dev, "%s: clk_bulk_get failed: %d\n", s->tag, ret);
+		return ret;
+	}
+	s->clks_acquired = true;
+
+	s->rst_cldma_ao = devm_reset_control_get_exclusive(dev, "cldma-ao");
+	if (IS_ERR(s->rst_cldma_ao)) {
+		ret = PTR_ERR(s->rst_cldma_ao);
+		dev_err(dev, "%s: reset cldma-ao failed: %d\n", s->tag, ret);
+		return ret;
+	}
+	s->rst_cldma_pd = devm_reset_control_get_exclusive(dev, "cldma-pd");
+	if (IS_ERR(s->rst_cldma_pd)) {
+		ret = PTR_ERR(s->rst_cldma_pd);
+		dev_err(dev, "%s: reset cldma-pd failed: %d\n", s->tag, ret);
+		return ret;
+	}
+	s->rst_ccif = devm_reset_control_get_exclusive(dev, "ap-md-ccif");
+	if (IS_ERR(s->rst_ccif)) {
+		ret = PTR_ERR(s->rst_ccif);
+		dev_err(dev, "%s: reset ap-md-ccif failed: %d\n", s->tag, ret);
+		return ret;
 	}
 
-	rst_cldma_ao = devm_reset_control_get_exclusive(dev, "cldma-ao");
-	if (IS_ERR(rst_cldma_ao)) {
-		ret = PTR_ERR(rst_cldma_ao);
-		dev_err(dev, "p1b_s2: reset cldma-ao failed: %d\n", ret);
-		goto cleanup;
-	}
-	rst_cldma_pd = devm_reset_control_get_exclusive(dev, "cldma-pd");
-	if (IS_ERR(rst_cldma_pd)) {
-		ret = PTR_ERR(rst_cldma_pd);
-		dev_err(dev, "p1b_s2: reset cldma-pd failed: %d\n", ret);
-		goto cleanup;
-	}
-	rst_ccif = devm_reset_control_get_exclusive(dev, "ap-md-ccif");
-	if (IS_ERR(rst_ccif)) {
-		ret = PTR_ERR(rst_ccif);
-		dev_err(dev, "p1b_s2: reset ap-md-ccif failed: %d\n", ret);
-		goto cleanup;
+	s->vmodem = devm_regulator_get_optional(dev, "vmodem");
+	if (IS_ERR(s->vmodem)) {
+		dev_warn(dev, "%s: vmodem regulator optional err: %ld\n",
+			 s->tag, PTR_ERR(s->vmodem));
+		s->vmodem = NULL;
 	}
 
-	vmodem = devm_regulator_get_optional(dev, "vmodem");
-	if (IS_ERR(vmodem)) {
-		dev_warn(dev, "p1b_s2: vmodem regulator optional err: %ld\n",
-			 PTR_ERR(vmodem));
-		vmodem = NULL;
-	}
-
-	irq_ccif0 = platform_get_irq_byname(pdev, "ap-ccif0");
-	irq_ccif0_ex = platform_get_irq_byname(pdev, "ap-ccif0-ex");
-	irq_md_wdt = platform_get_irq_byname(pdev, "md-wdt");
-	if (irq_ccif0 < 0 || irq_ccif0_ex < 0 || irq_md_wdt < 0) {
-		dev_err(dev, "p1b_s2: missing IRQs (ccif0=%d ccif0_ex=%d wdt=%d)\n",
-			irq_ccif0, irq_ccif0_ex, irq_md_wdt);
-		ret = -EINVAL;
-		goto cleanup;
+	s->irq_ccif0 = platform_get_irq_byname(s->pdev, "ap-ccif0");
+	s->irq_ccif0_ex = platform_get_irq_byname(s->pdev, "ap-ccif0-ex");
+	s->irq_md_wdt = platform_get_irq_byname(s->pdev, "md-wdt");
+	if (s->irq_ccif0 < 0 || s->irq_ccif0_ex < 0 || s->irq_md_wdt < 0) {
+		dev_err(dev, "%s: missing IRQs (ccif0=%d ccif0_ex=%d wdt=%d)\n",
+			s->tag, s->irq_ccif0, s->irq_ccif0_ex, s->irq_md_wdt);
+		return -EINVAL;
 	}
 
 	/* Verify md-smem-ncache@72000000 bounds from DT memory-region[1] */
 	mem_np = of_parse_phandle(np, "memory-region", 1);
 	if (!mem_np) {
-		dev_err(dev, "p1b_s2: memory-region[1] (md-smem-ncache) missing\n");
-		ret = -EINVAL;
-		goto cleanup;
+		dev_err(dev, "%s: memory-region[1] (md-smem-ncache) missing\n",
+			s->tag);
+		return -EINVAL;
 	}
 	ret = of_address_to_resource(mem_np, 0, &smem_res);
 	of_node_put(mem_np);
 	if (ret || smem_res.start != MD_SMEM_NCACHE_EXPECTED_ADDR ||
-	    resource_size(&smem_res) < MD_SMEM_NCACHE_MIN_SIZE) {
-		dev_err(dev, "p1b_s2: unexpected md-smem-ncache %pa sz=0x%llx (ret=%d)\n",
-			&smem_res.start, (unsigned long long)resource_size(&smem_res),
-			ret);
-		ret = ret ? ret : -EINVAL;
-		goto cleanup;
+	    resource_size(&smem_res) < s->smem_map_size) {
+		dev_err(dev, "%s: unexpected md-smem-ncache %pa sz=0x%llx (need>=0x%zx ret=%d)\n",
+			s->tag, &smem_res.start,
+			(unsigned long long)resource_size(&smem_res),
+			s->smem_map_size, ret);
+		return ret ? ret : -EINVAL;
 	}
 
-	/* Step 1: Pre-flight hardware ABI safety checks (strictly RO) */
-	regmap_read(infracfg, INFRA_AO_MD1_REMAP_LOCK, &lock_val);
-	regmap_read(infracfg, INFRA_AO_MD1_BANK4_MAP0, &bank4_map0);
-	regmap_read(scpsys, SPM_PWR_STATUS, &pwr_sta);
-	regmap_read(scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
-	dev_info(dev, "p1b_s2: pre-flight lock=0x%08x(bit16=%u) bank4_map0=0x%08x pwr_sta=(0x%08x,0x%08x)\n",
-		 lock_val, !!(lock_val & INFRA_AO_MD1_REMAP_LOCK_BIT),
+	/* Pre-flight hardware ABI safety checks (strictly RO) */
+	regmap_read(s->infracfg, INFRA_AO_MD1_REMAP_LOCK, &lock_val);
+	regmap_read(s->infracfg, INFRA_AO_MD1_BANK4_MAP0, &bank4_map0);
+	regmap_read(s->scpsys, SPM_PWR_STATUS, &pwr_sta);
+	regmap_read(s->scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
+	dev_info(dev, "%s: pre-flight lock=0x%08x(bit16=%u) bank4_map0=0x%08x pwr_sta=(0x%08x,0x%08x)\n",
+		 s->tag, lock_val, !!(lock_val & INFRA_AO_MD1_REMAP_LOCK_BIT),
 		 bank4_map0, pwr_sta, pwr_sta2);
 	if (!(lock_val & INFRA_AO_MD1_REMAP_LOCK_BIT) ||
 	    (bank4_map0 & 0xffffU) != 0x0073U) {
-		dev_err(dev, "p1b_s2: ABORT pre-flight remap mismatch (expect lock_bit16=1 bank4_map0_lo=0x0073)\n");
-		ret = -EIO;
-		goto cleanup;
+		dev_err(dev, "%s: ABORT pre-flight remap mismatch (expect lock_bit16=1 bank4_map0_lo=0x0073)\n",
+			s->tag);
+		return -EIO;
 	}
 
-	/* Verify EMI_MPU region 24 grants AP(D0) RW access to 0x72000000 */
-	dev_info(dev, "p1b_s2: pre-flight smc emimpu64_read r=24 calling...\n");
+	/* Verify EMI_MPU region 24 grants AP(D0) RW across FULL mapped SMEM range */
+	dev_info(dev, "%s: pre-flight smc emimpu64_read r=24 calling...\n", s->tag);
 	if (emimpu_read_ro(EMIMPU_SA_OFF(24), &r24_sa) ||
 	    emimpu_read_ro(EMIMPU_EA_OFF(24), &r24_ea) ||
 	    emimpu_read_ro(EMIMPU_APC_OFF(24, 0), &r24_apc0)) {
-		dev_err(dev, "p1b_s2: ABORT failed to verify EMI_MPU region 24\n");
-		ret = -EIO;
-		goto cleanup;
+		dev_err(dev, "%s: ABORT failed to verify EMI_MPU region 24\n",
+			s->tag);
+		return -EIO;
 	}
 	r24_start = ((u64)r24_sa << 16) + EMIMPU_DRAM_OFFSET;
 	r24_end = (((u64)r24_ea << 16) + EMIMPU_DRAM_OFFSET) | 0xffffULL;
-	dev_info(dev, "p1b_s2: pre-flight emimpu r=24 [0x%09llx..0x%09llx] apc0=0x%08x D0=%u D1=%u\n",
-		 (unsigned long long)r24_start, (unsigned long long)r24_end,
-		 r24_apc0, r24_apc0 & 0x7U, (r24_apc0 >> 3) & 0x7U);
+	dev_info(dev, "%s: pre-flight emimpu r=24 [0x%09llx..0x%09llx] apc0=0x%08x D0=%u D1=%u (need 0x%zx)\n",
+		 s->tag, (unsigned long long)r24_start,
+		 (unsigned long long)r24_end, r24_apc0,
+		 r24_apc0 & 0x7U, (r24_apc0 >> 3) & 0x7U, s->smem_map_size);
 	if (r24_start > MD_SMEM_NCACHE_EXPECTED_ADDR ||
-	    r24_end < (MD_SMEM_NCACHE_EXPECTED_ADDR + SZ_64K - 1) ||
+	    r24_end < (MD_SMEM_NCACHE_EXPECTED_ADDR + s->smem_map_size - 1) ||
 	    (r24_apc0 & 0x7U) != 0) {
-		dev_err(dev, "p1b_s2: ABORT EMI_MPU r=24 does not grant AP(D0) RW on 0x72000000\n");
-		ret = -EACCES;
-		goto cleanup;
+		dev_err(dev, "%s: ABORT EMI_MPU r=24 does not grant AP(D0) RW across 0x72000000+0x%zx\n",
+			s->tag, s->smem_map_size);
+		return -EACCES;
 	}
 
-	md1_cfg = ioremap(MD1_CFG_BASE_PHYS, MD1_CFG_SIZE);
-	cen_emi = ioremap(CEN_EMI_BASE_PHYS, CEN_EMI_SIZE);
-	smem_nc = memremap(MD_SMEM_NCACHE_EXPECTED_ADDR, SZ_64K, MEMREMAP_WC);
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	sram_snap = kcalloc(APCCIF_SRAM_WORDS, sizeof(u32), GFP_KERNEL);
-	if (!md1_cfg || !cen_emi || !smem_nc || !ctx || !sram_snap) {
-		ret = -ENOMEM;
-		goto cleanup;
-	}
+	s->md1_cfg = ioremap(MD1_CFG_BASE_PHYS, MD1_CFG_SIZE);
+	s->cen_emi = ioremap(CEN_EMI_BASE_PHYS, CEN_EMI_SIZE);
+	s->smem_nc = memremap(MD_SMEM_NCACHE_EXPECTED_ADDR, s->smem_map_size,
+			      MEMREMAP_WC);
+	s->ctx = kzalloc(sizeof(*s->ctx), GFP_KERNEL);
+	s->sram_snap = kcalloc(APCCIF_SRAM_WORDS, sizeof(u32), GFP_KERNEL);
+	if (!s->md1_cfg || !s->cen_emi || !s->smem_nc || !s->ctx ||
+	    !s->sram_snap)
+		return -ENOMEM;
 
-	ctx->dev = dev;
-	ctx->ap_ccif0 = ap_ccif0;
-	init_completion(&ctx->ev_comp);
-	atomic_set(&ctx->ccif_rx_mask, 0);
-	atomic_set(&ctx->ccif_ex_mask, 0);
-	atomic_set(&ctx->ccif0_irq_cnt, 0);
-	atomic_set(&ctx->ccif0_ex_irq_cnt, 0);
-	atomic_set(&ctx->wdt_irq_cnt, 0);
+	s->ctx->dev = dev;
+	s->ctx->ap_ccif0 = s->ap_ccif0;
+	init_completion(&s->ctx->ev_comp);
+	atomic_set(&s->ctx->ccif_rx_mask, 0);
+	atomic_set(&s->ctx->ccif_ex_mask, 0);
+	atomic_set(&s->ctx->ccif0_irq_cnt, 0);
+	atomic_set(&s->ctx->ccif0_spurious_cnt, 0);
+	atomic_set(&s->ctx->ccif0_ex_irq_cnt, 0);
+	atomic_set(&s->ctx->ccif0_ex_spurious_cnt, 0);
+	atomic_set(&s->ctx->wdt_irq_cnt, 0);
+	s->prev_s0 = 0xffffffffU;
+	s->prev_s1 = 0xffffffffU;
 
-	p1b_s2_dump_emi_mpu_status(dev, cen_emi, "pre");
-	p1b_s2_read_boot_stats(md1_cfg, &stats0, &stats1);
-	dev_info(dev, "p1b_s2: pre-flight BOOT_STATS0=0x%08x BOOT_STATS1=0x%08x\n",
-		 stats0, stats1);
+	p1b_s2_dump_emi_mpu_status(dev, s->cen_emi, "pre");
+	p1b_s2_read_boot_stats(s->md1_cfg, &stats0, &stats1);
+	dev_info(dev, "%s: pre-flight BOOT_STATS0=0x%08x BOOT_STATS1=0x%08x\n",
+		 s->tag, stats0, stats1);
 
-	/* Step 2: Prepare SMEM debug/DBM sub-regions, clocks, CCIF0, CLDMA, IRQs */
-	memset(smem_nc, 0, SZ_64K);
-	{
-		u32 *dbm = (u32 *)((u8 *)smem_nc + MD_SMEM_DBM_OFF);
+	/* Prepare non-cacheable SMEM debug/DBM sub-regions (and CCIF0 ringbufs for Step 3) */
+	memset(s->smem_nc, 0, s->smem_map_size);
+	md1_init_dbm_and_thermal(s);
+	dev_info(dev, "%s: cleared md-smem-ncache[0..0x%zx] + initialized DBM guards at +0x%x\n",
+		 s->tag, s->smem_map_size, MD_SMEM_DBM_OFF);
 
-		dbm[0] = MD_SMEM_DBM_GUARD_MAGIC;
-		dbm[1] = MD_SMEM_DBM_GUARD_MAGIC;
-		dbm[2 + MD_SMEM_DBM_DATA_SIZE / sizeof(u32)] = MD_SMEM_DBM_GUARD_MAGIC;
-		dbm[3 + MD_SMEM_DBM_DATA_SIZE / sizeof(u32)] = MD_SMEM_DBM_GUARD_MAGIC;
-		wmb();
-	}
-	dev_info(dev, "p1b_s2: cleared md-smem-ncache[0..64K] + initialized DBM guards at +0x%x\n",
-		 MD_SMEM_DBM_OFF);
+	if (init_ringbufs)
+		md1_init_ccif_ringbufs(s);
 
-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(clk_names), clks);
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(md1_clk_names), s->clks);
 	if (ret) {
-		dev_err(dev, "p1b_s2: clk_bulk_prepare_enable failed: %d\n", ret);
-		goto cleanup;
+		dev_err(dev, "%s: clk_bulk_prepare_enable failed: %d\n",
+			s->tag, ret);
+		return ret;
 	}
-	clks_enabled = true;
+	s->clks_enabled = true;
 
-	p1b_s2_reset_ccif0_hw(rst_ccif, ap_ccif0, md_ccif0, true);
+	p1b_s2_reset_ccif0_hw(s->rst_ccif, s->ap_ccif0, s->md_ccif0, true);
 
-	reset_control_assert(rst_cldma_ao);
+	reset_control_assert(s->rst_cldma_ao);
 	udelay(10);
-	reset_control_deassert(rst_cldma_ao);
-	reset_control_assert(rst_cldma_pd);
+	reset_control_deassert(s->rst_cldma_ao);
+	reset_control_assert(s->rst_cldma_pd);
 	udelay(10);
-	reset_control_deassert(rst_cldma_pd);
-	regmap_set_bits(infracfg, INFRA_CLDMA_CTRL_REG, INFRA_CLDMA_IP_BUSY_MASK);
-	dev_info(dev, "p1b_s2: CCIF0+CLDMA reset complete (cldma_ao[0x0]=0x%08x cldma_pd[0x860]=0x%08x ap_ccif0 CON=0x%x BUSY=0x%x RCHNUM=0x%x)\n",
-		 readl(cldma_ao + 0x000), readl(cldma_pd + 0x860),
-		 readl(ap_ccif0 + APCCIF_CON), readl(ap_ccif0 + APCCIF_BUSY),
-		 readl(ap_ccif0 + APCCIF_RCHNUM));
+	reset_control_deassert(s->rst_cldma_pd);
+	regmap_set_bits(s->infracfg, INFRA_CLDMA_CTRL_REG,
+			INFRA_CLDMA_IP_BUSY_MASK);
+	dev_info(dev, "%s: CCIF0+CLDMA reset complete (cldma_ao[0x0]=0x%08x cldma_pd[0x860]=0x%08x ap_ccif0 CON=0x%x BUSY=0x%x RCHNUM=0x%x)\n",
+		 s->tag, readl(s->cldma_ao + 0x000), readl(s->cldma_pd + 0x860),
+		 readl(s->ap_ccif0 + APCCIF_CON),
+		 readl(s->ap_ccif0 + APCCIF_BUSY),
+		 readl(s->ap_ccif0 + APCCIF_RCHNUM));
 
-	ret = request_irq(irq_ccif0, p1b_s2_ccif0_isr, 0, "p1b-s2-ccif0", ctx);
+	ret = request_irq(s->irq_ccif0, p1b_s2_ccif0_isr, 0,
+			  "rmx3171-md1-ccif0", s->ctx);
 	if (ret) {
-		dev_err(dev, "p1b_s2: request_irq(ap-ccif0=%d) failed: %d\n",
-			irq_ccif0, ret);
-		goto cleanup;
+		dev_err(dev, "%s: request_irq(ap-ccif0=%d) failed: %d\n",
+			s->tag, s->irq_ccif0, ret);
+		return ret;
 	}
-	irq_ccif0_req = true;
+	s->irq_ccif0_req = true;
 
-	ret = request_irq(irq_ccif0_ex, p1b_s2_ccif0_ex_isr, 0,
-			  "p1b-s2-ccif0-ex", ctx);
+	ret = request_irq(s->irq_ccif0_ex, p1b_s2_ccif0_ex_isr, 0,
+			  "rmx3171-md1-ccif0-ex", s->ctx);
 	if (ret) {
-		dev_err(dev, "p1b_s2: request_irq(ap-ccif0-ex=%d) failed: %d\n",
-			irq_ccif0_ex, ret);
-		goto cleanup;
+		dev_err(dev, "%s: request_irq(ap-ccif0-ex=%d) failed: %d\n",
+			s->tag, s->irq_ccif0_ex, ret);
+		return ret;
 	}
-	irq_ccif0_ex_req = true;
+	s->irq_ccif0_ex_req = true;
 
-	ret = request_irq(irq_md_wdt, p1b_s2_md_wdt_isr, 0, "p1b-s2-md-wdt", ctx);
+	ret = request_irq(s->irq_md_wdt, p1b_s2_md_wdt_isr, 0,
+			  "rmx3171-md1-wdt", s->ctx);
 	if (ret) {
-		dev_err(dev, "p1b_s2: request_irq(md-wdt=%d) failed: %d\n",
-			irq_md_wdt, ret);
-		goto cleanup;
+		dev_err(dev, "%s: request_irq(md-wdt=%d) failed: %d\n",
+			s->tag, s->irq_md_wdt, ret);
+		return ret;
 	}
-	irq_md_wdt_req = true;
+	s->irq_md_wdt_req = true;
 
-	/* Step 3: Stock-verified md_cd_power_on() */
-	regmap_read(topckgen, TOPCKGEN_CLK_MODE, &topckgen_orig);
-	regmap_clear_bits(topckgen, TOPCKGEN_CLK_MODE, BIT(8) | BIT(9));
-	topckgen_cleared = true;
-	regmap_read(topckgen, TOPCKGEN_CLK_MODE, &val);
-	dev_info(dev, "p1b_s2: TOPCKGEN[0x0] 0x%08x -> 0x%08x\n",
-		 topckgen_orig, val);
+	return 0;
+}
 
-	if (vmodem) {
-		ret = regulator_enable(vmodem);
+static int md1_session_power_on_and_let_go(struct rmx3171_md1_session *s)
+{
+	struct device *dev = s->dev;
+	void __iomem *md_pll = NULL, *md_clksw = NULL;
+	void __iomem *md_rgu = NULL, *md_boot_page = NULL;
+	u32 val = 0, dcxo_cw23 = 0, pwr_sta = 0, pwr_sta2 = 0, md1_pwr_con = 0;
+	int ret;
+
+	/* Stock-verified md_cd_power_on() */
+	regmap_read(s->topckgen, TOPCKGEN_CLK_MODE, &s->topckgen_orig);
+	regmap_clear_bits(s->topckgen, TOPCKGEN_CLK_MODE, BIT(8) | BIT(9));
+	s->topckgen_cleared = true;
+	regmap_read(s->topckgen, TOPCKGEN_CLK_MODE, &val);
+	dev_info(dev, "%s: TOPCKGEN[0x0] 0x%08x -> 0x%08x\n",
+		 s->tag, s->topckgen_orig, val);
+
+	if (s->vmodem) {
+		ret = regulator_enable(s->vmodem);
 		if (ret) {
-			dev_err(dev, "p1b_s2: vmodem enable failed: %d\n", ret);
-			goto cleanup;
+			dev_err(dev, "%s: vmodem enable failed: %d\n",
+				s->tag, ret);
+			return ret;
 		}
-		vmodem_enabled = true;
-		dev_info(dev, "p1b_s2: vmodem enabled=%d voltage_uv=%d\n",
-			 regulator_is_enabled(vmodem), regulator_get_voltage(vmodem));
+		s->vmodem_enabled = true;
+		dev_info(dev, "%s: vmodem enabled=%d voltage_uv=%d\n",
+			 s->tag, regulator_is_enabled(s->vmodem),
+			 regulator_get_voltage(s->vmodem));
 	}
 
-	if (pmic_rm) {
-		regmap_update_bits(pmic_rm, MT6358_DCXO_CW23, BIT(0), 0);
-		if (!regmap_read(pmic_rm, MT6358_DCXO_CW23, &dcxo_cw23))
-			dev_info(dev, "p1b_s2: DCXO_CW23=0x%04x bb_lpm_cel=%u\n",
-				 dcxo_cw23, !!(dcxo_cw23 & BIT(0)));
+	if (s->pmic_rm) {
+		regmap_update_bits(s->pmic_rm, MT6358_DCXO_CW23, BIT(0), 0);
+		if (!regmap_read(s->pmic_rm, MT6358_DCXO_CW23, &dcxo_cw23))
+			dev_info(dev, "%s: DCXO_CW23=0x%04x bb_lpm_cel=%u\n",
+				 s->tag, dcxo_cw23, !!(dcxo_cw23 & BIT(0)));
 	}
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
-		dev_err(dev, "p1b_s2: MD1 PD power-on failed: %d\n", ret);
-		goto cleanup;
+		dev_err(dev, "%s: MD1 PD power-on failed: %d\n", s->tag, ret);
+		return ret;
 	}
-	md1_powered = true;
-	regmap_read(scpsys, SPM_PWR_STATUS, &pwr_sta);
-	regmap_read(scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
-	regmap_read(scpsys, SPM_MD1_PWR_CON, &md1_pwr_con);
-	dev_info(dev, "p1b_s2: MD1 PD ON pwr_sta=(0x%08x,0x%08x) md1_pwr_con=0x%08x\n",
-		 pwr_sta, pwr_sta2, md1_pwr_con);
+	s->md1_powered = true;
+	regmap_read(s->scpsys, SPM_PWR_STATUS, &pwr_sta);
+	regmap_read(s->scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
+	regmap_read(s->scpsys, SPM_MD1_PWR_CON, &md1_pwr_con);
+	dev_info(dev, "%s: MD1 PD ON pwr_sta=(0x%08x,0x%08x) md1_pwr_con=0x%08x\n",
+		 s->tag, pwr_sta, pwr_sta2, md1_pwr_con);
 
-	ret = p1b_s2_pre_access_md_reg(dev, infracfg);
+	ret = p1b_s2_pre_access_md_reg(dev, s->infracfg);
 	if (ret) {
-		dev_err(dev, "p1b_s2: pre_access_md_reg failed: %d\n", ret);
-		goto cleanup;
+		dev_err(dev, "%s: pre_access_md_reg failed: %d\n", s->tag, ret);
+		return ret;
 	}
 
-	regmap_update_bits(infracfg, INFRA_AO_MD_SRCCLKENA, 0xffU, 0x21U);
-	regmap_read(infracfg, INFRA_AO_MD_SRCCLKENA, &val);
-	dev_info(dev, "p1b_s2: INFRA_AO[0xf0c] MD_SRCCLKENA=0x%08x\n", val);
+	regmap_update_bits(s->infracfg, INFRA_AO_MD_SRCCLKENA, 0xffU, 0x21U);
+	regmap_read(s->infracfg, INFRA_AO_MD_SRCCLKENA, &val);
+	dev_info(dev, "%s: INFRA_AO[0xf0c] MD_SRCCLKENA=0x%08x\n", s->tag, val);
 
 	/* Map MD-side registers ONLY while MD1 is ON and PERI2MD_PROT is clear */
 	md_pll = ioremap(MDTOP_PLLMIXED_PHYS, MDTOP_REG_SIZE);
@@ -1555,150 +3775,37 @@ static int run_stage5_p1b_s2(struct platform_device *pdev)
 	md_boot_page = ioremap(MD_BOOT_VECTOR_PAGE_PHYS, SZ_4K);
 	if (!md_pll || !md_clksw || !md_rgu || !md_boot_page) {
 		ret = -ENOMEM;
-		goto cleanup;
+		goto err_unmap;
 	}
 
-	ret = p1b_s2_md1_pll_init(dev, apmixed, md_pll, md_clksw);
+	ret = p1b_s2_md1_pll_init(dev, s->apmixed, md_pll, md_clksw);
 	if (ret)
-		goto cleanup;
+		goto err_unmap;
 
 	writel(WDT_MD_MODE_KEY, md_rgu + WDT_MD_MODE_OFF);
-	dev_info(dev, "p1b_s2: MD_RGU WDT disabled (reg=0x%08x)\n",
-		 readl(md_rgu + WDT_MD_MODE_OFF));
+	dev_info(dev, "%s: MD_RGU WDT disabled (reg=0x%08x)\n",
+		 s->tag, readl(md_rgu + WDT_MD_MODE_OFF));
 
-	/* Step 4: Stock-verified md_cd_let_md_go() */
-	start_jiffies = jiffies;
+	/* Stock-verified md_cd_let_md_go() */
+	s->start_jiffies = jiffies;
 	writel(1, md_boot_page + MD_BOOT_VECTOR_EN_OFF);
 	val = readl(md_boot_page + MD_BOOT_VECTOR_EN_OFF);
-	md_let_go_done = true;
-	dev_info(dev, "p1b_s2: MD_BOOT_VECTOR_EN[0x20000024]=0x%08x (MD1 released!)\n",
-		 val);
+	s->md_let_go_done = true;
+	dev_info(dev, "%s: MD_BOOT_VECTOR_EN[0x20000024]=0x%08x (MD1 released!)\n",
+		 s->tag, val);
 
 	/* Immediately unmap all 0x20xxxxxx MD regs before setting PERI2MD_PROT */
 	iounmap(md_boot_page);
-	md_boot_page = NULL;
 	iounmap(md_rgu);
-	md_rgu = NULL;
 	iounmap(md_clksw);
-	md_clksw = NULL;
 	iounmap(md_pll);
-	md_pll = NULL;
 
-	ret = p1b_s2_post_access_md_reg(dev, infracfg);
-	if (ret) {
-		dev_err(dev, "p1b_s2: post_access_md_reg failed: %d\n", ret);
-		goto dump_and_cleanup;
-	}
+	ret = p1b_s2_post_access_md_reg(dev, s->infracfg);
+	if (ret)
+		dev_err(dev, "%s: post_access_md_reg failed: %d\n", s->tag, ret);
+	return ret;
 
-	/* Step 5: Bounded observation loop for BOOT_STATS0/1 & AP_CCIF0 HS1 */
-	deadline = start_jiffies + msecs_to_jiffies(timeout_ms);
-
-	while (time_before(jiffies, deadline)) {
-		u32 rx_mask, ex_mask, wdt_cnt, live_rchnum;
-		unsigned int elapsed_ms;
-
-		wait_for_completion_timeout(&ctx->ev_comp, msecs_to_jiffies(50));
-		elapsed_ms = jiffies_to_msecs(jiffies - start_jiffies);
-
-		p1b_s2_read_boot_stats(md1_cfg, &stats0, &stats1);
-		if (stats0 != prev_s0 || stats1 != prev_s1) {
-			dev_info(dev, "p1b_s2: +%ums BOOT_STATS0=0x%08x BOOT_STATS1=0x%08x\n",
-				 elapsed_ms, stats0, stats1);
-			prev_s0 = stats0;
-			prev_s1 = stats1;
-		}
-
-		/* Direct poll fallback in case an IRQ was masked or missed */
-		live_rchnum = readl(ap_ccif0 + APCCIF_RCHNUM);
-		if (live_rchnum) {
-			atomic_or(live_rchnum, &ctx->ccif_rx_mask);
-			writel(live_rchnum, ap_ccif0 + APCCIF_ACK);
-		}
-
-		rx_mask = atomic_read(&ctx->ccif_rx_mask);
-		ex_mask = atomic_read(&ctx->ccif_ex_mask);
-		wdt_cnt = atomic_read(&ctx->wdt_irq_cnt);
-
-		if (rx_mask & BIT(CCIF_D2H_SRAM_BIT)) {
-			hs1_received = true;
-			dev_info(dev, "p1b_s2: +%ums AP_CCIF0 HS1 D2H_SRAM received! (rx_mask=0x%08x ex_mask=0x%08x)\n",
-				 elapsed_ms, rx_mask, ex_mask);
-			for (i = 0; i < APCCIF_SRAM_WORDS; i++)
-				sram_snap[i] = readl(ap_ccif0 + APCCIF_CHDATA +
-						     i * sizeof(u32));
-			p1b_s2_decode_hs1(dev, sram_snap);
-			print_hex_dump(KERN_INFO, "rmx3171_md1_probe: hs1_sram_head: ",
-				       DUMP_PREFIX_OFFSET, 16, 4,
-				       sram_snap, 128, true);
-			break;
-		}
-
-		if (wdt_cnt || (rx_mask & BIT(CCIF_D2H_EX_INIT_BIT))) {
-			early_fault = true;
-			dev_warn(dev, "p1b_s2: +%ums early MD fault/WDT (wdt=%u rx_mask=0x%08x ex_mask=0x%08x)\n",
-				 elapsed_ms, wdt_cnt, rx_mask, ex_mask);
-			break;
-		}
-	}
-
-dump_and_cleanup:
-	/* Diagnostic snapshot on BOTH pass and timeout/exception */
-	p1b_s2_read_boot_stats(md1_cfg, &stats0, &stats1);
-	regmap_read(scpsys, SPM_PCM_REG13_DATA, &r13);
-	regmap_read(scpsys, SPM_AP_MDSRC_REQ, &mdsrc);
-	regmap_read(scpsys, SPM_PWR_STATUS, &pwr_sta);
-	regmap_read(scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
-
-	dev_info(dev, "p1b_s2: final verdict=%s elapsed=%ums BOOT_STATS=(0x%08x,0x%08x)\n",
-		 hs1_received ? "HS1_PASS" :
-		 (early_fault ? "EARLY_MD_FAULT" : "TIMEOUT_NO_HS1"),
-		 md_let_go_done ? jiffies_to_msecs(jiffies - start_jiffies) : 0,
-		 stats0, stats1);
-	dev_info(dev, "p1b_s2: SPM PCM_REG13=0x%08x(apsrc=%u sleep_n=%u) AP_MDSRC_REQ=0x%08x pwr_sta=(0x%08x,0x%08x)\n",
-		 r13, !!(r13 & BIT(3)), !!(r13 & BIT(14)), mdsrc, pwr_sta, pwr_sta2);
-	dev_info(dev, "p1b_s2: IRQs ccif0=%d ccif0_ex=%d wdt=%d rx_mask=0x%08x ex_mask=0x%08x\n",
-		 atomic_read(&ctx->ccif0_irq_cnt),
-		 atomic_read(&ctx->ccif0_ex_irq_cnt),
-		 atomic_read(&ctx->wdt_irq_cnt),
-		 atomic_read(&ctx->ccif_rx_mask),
-		 atomic_read(&ctx->ccif_ex_mask));
-	dev_info(dev, "p1b_s2: AP_CCIF0 CON=0x%x BUSY=0x%x START=0x%x RCHNUM=0x%x ACK=0x%x\n",
-		 readl(ap_ccif0 + APCCIF_CON), readl(ap_ccif0 + APCCIF_BUSY),
-		 readl(ap_ccif0 + APCCIF_START), readl(ap_ccif0 + APCCIF_RCHNUM),
-		 readl(ap_ccif0 + APCCIF_ACK));
-	dev_info(dev, "p1b_s2: MD_CCIF0 CON=0x%x BUSY=0x%x START=0x%x RCHNUM=0x%x ACK=0x%x\n",
-		 readl(md_ccif0 + APCCIF_CON), readl(md_ccif0 + APCCIF_BUSY),
-		 readl(md_ccif0 + APCCIF_START), readl(md_ccif0 + APCCIF_RCHNUM),
-		 readl(md_ccif0 + APCCIF_ACK));
-	p1b_s2_dump_emi_mpu_status(dev, cen_emi, "post");
-
-	/* Snapshot CCIF0 SRAM head (if not dumped on HS1) + tail bootup trace */
-	for (i = 0; i < APCCIF_SRAM_WORDS; i++)
-		sram_snap[i] = readl(ap_ccif0 + APCCIF_CHDATA + i * sizeof(u32));
-	if (!hs1_received)
-		print_hex_dump(KERN_INFO, "rmx3171_md1_probe: ccif_sram_head: ",
-			       DUMP_PREFIX_OFFSET, 16, 4, sram_snap, 64, true);
-	print_hex_dump(KERN_INFO, "rmx3171_md1_probe: ccif_sram_tail: ",
-		       DUMP_PREFIX_OFFSET, 16, 4,
-		       (const u8 *)sram_snap + APCCIF_SRAM_SIZE - 80, 80, true);
-
-	/* Snapshot non-cacheable SMEM debug headers (MDCCCI_DBG & MDSS_DBG) */
-	print_hex_dump(KERN_INFO, "rmx3171_md1_probe: smem_mdccci_dbg: ",
-		       DUMP_PREFIX_OFFSET, 16, 4,
-		       (const u8 *)smem_nc + MD_SMEM_MDCCCI_DBG_OFF, 64, true);
-	print_hex_dump(KERN_INFO, "rmx3171_md1_probe: smem_mdss_dbg: ",
-		       DUMP_PREFIX_OFFSET, 16, 4,
-		       (const u8 *)smem_nc + MD_SMEM_MDSS_DBG_OFF, 64, true);
-
-cleanup:
-	/* Step 6: Stock-matched teardown back to md1 off-0 */
-	if (irq_md_wdt_req)
-		free_irq(irq_md_wdt, ctx);
-	if (irq_ccif0_ex_req)
-		free_irq(irq_ccif0_ex, ctx);
-	if (irq_ccif0_req)
-		free_irq(irq_ccif0, ctx);
-
+err_unmap:
 	if (md_boot_page)
 		iounmap(md_boot_page);
 	if (md_rgu)
@@ -1707,58 +3814,342 @@ cleanup:
 		iounmap(md_clksw);
 	if (md_pll)
 		iounmap(md_pll);
+	return ret;
+}
 
-	if (md1_powered) {
-		put_ret = pm_runtime_put_sync(dev);
-		regmap_read(scpsys, SPM_PWR_STATUS, &pwr_sta);
-		regmap_read(scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
-		dev_info(dev, "p1b_s2: teardown MD1 PD put_sync ret=%d suspended=%d pwr_sta=(0x%08x,0x%08x) md1_off=%u\n",
-			 put_ret, pm_runtime_status_suspended(dev),
-			 pwr_sta, pwr_sta2,
-			 !((pwr_sta | pwr_sta2) & BIT(0)));
-		if (put_ret || ((pwr_sta | pwr_sta2) & BIT(0)))
-			dev_warn(dev, "p1b_s2: MD1 PD did not reach off-0 cleanly; cold reboot recommended\n");
-		regmap_update_bits(infracfg, INFRA_AO_MD_SRCCLKENA, 0xffU, 0x0U);
-		regmap_clear_bits(infracfg, INFRA_AP2MD_DUMMY_REG, INFRA_AP2MD_DUMMY_BIT);
+static void md1_session_poll_boot_stats(struct rmx3171_md1_session *s)
+{
+	u32 stats0 = 0, stats1 = 0;
+
+	p1b_s2_read_boot_stats(s->md1_cfg, &stats0, &stats1);
+	if (stats0 != s->prev_s0 || stats1 != s->prev_s1) {
+		dev_info(s->dev, "%s: +%ums BOOT_STATS0=0x%08x BOOT_STATS1=0x%08x\n",
+			 s->tag,
+			 jiffies_to_msecs(jiffies - s->start_jiffies),
+			 stats0, stats1);
+		s->prev_s0 = stats0;
+		s->prev_s1 = stats1;
+	}
+}
+
+static void md1_session_wait_hs1(struct rmx3171_md1_session *s,
+				 unsigned int timeout_ms)
+{
+	unsigned long deadline = s->start_jiffies + msecs_to_jiffies(timeout_ms);
+
+	while (time_before(jiffies, deadline)) {
+		u32 rx_mask, ex_mask, wdt_cnt, live_rchnum;
+		unsigned int elapsed_ms;
+
+		wait_for_completion_timeout(&s->ctx->ev_comp,
+					    msecs_to_jiffies(50));
+		elapsed_ms = jiffies_to_msecs(jiffies - s->start_jiffies);
+
+		md1_session_poll_boot_stats(s);
+
+		/* Direct poll fallback in case an IRQ was masked or missed */
+		live_rchnum = readl(s->ap_ccif0 + APCCIF_RCHNUM);
+		if (live_rchnum) {
+			atomic_or(live_rchnum, &s->ctx->ccif_rx_mask);
+			if (live_rchnum & 0xffff0000U)
+				atomic_or(live_rchnum & 0xffff0000U,
+					  &s->ctx->ccif_ex_mask);
+			writel(live_rchnum, s->ap_ccif0 + APCCIF_ACK);
+		}
+
+		rx_mask = atomic_read(&s->ctx->ccif_rx_mask);
+		ex_mask = atomic_read(&s->ctx->ccif_ex_mask);
+		wdt_cnt = atomic_read(&s->ctx->wdt_irq_cnt);
+
+		if (rx_mask & BIT(CCIF_D2H_SRAM_BIT)) {
+			atomic_fetch_andnot(BIT(CCIF_D2H_SRAM_BIT),
+					    &s->ctx->ccif_rx_mask);
+			ccif_sram_read_aligned32(s->ap_ccif0, 0, s->sram_snap,
+						 APCCIF_SRAM_WORDS);
+			s->hs1_received = true;
+			memcpy(s->md_hs1_features, &s->sram_snap[5],
+			       MD_FEATURE_COUNT);
+			dev_info(s->dev, "%s: +%ums AP_CCIF0 HS1 D2H_SRAM received! (rx_mask=0x%08x ex_mask=0x%08x)\n",
+				 s->tag, elapsed_ms, rx_mask, ex_mask);
+			p1b_s2_decode_hs1(s->dev, s->tag, s->sram_snap);
+			print_hex_dump(KERN_INFO,
+				       "rmx3171_md1_probe: hs1_sram_head: ",
+				       DUMP_PREFIX_OFFSET, 16, 4,
+				       s->sram_snap, 128, true);
+			break;
+		}
+
+		if (wdt_cnt || (rx_mask & BIT(CCIF_D2H_EX_INIT_BIT))) {
+			s->early_fault = true;
+			dev_warn(s->dev, "%s: +%ums early MD fault/WDT (wdt=%u rx_mask=0x%08x ex_mask=0x%08x)\n",
+				 s->tag, elapsed_ms, wdt_cnt, rx_mask, ex_mask);
+			break;
+		}
+	}
+}
+
+static void md1_session_dump_diag(struct rmx3171_md1_session *s,
+				  bool include_s3_diag)
+{
+	struct device *dev = s->dev;
+	u32 stats0 = 0, stats1 = 0, r13 = 0, mdsrc = 0;
+	u32 pwr_sta = 0, pwr_sta2 = 0;
+	const char *verdict;
+
+	p1b_s2_read_boot_stats(s->md1_cfg, &stats0, &stats1);
+	regmap_read(s->scpsys, SPM_PCM_REG13_DATA, &r13);
+	regmap_read(s->scpsys, SPM_AP_MDSRC_REQ, &mdsrc);
+	regmap_read(s->scpsys, SPM_PWR_STATUS, &pwr_sta);
+	regmap_read(s->scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
+
+	if (include_s3_diag) {
+		if (s->hs2_received)
+			verdict = "HS2_PASS";
+		else if (s->early_fault)
+			verdict = "EARLY_MD_FAULT";
+		else if (!s->hs1_received)
+			verdict = "TIMEOUT_NO_HS1";
+		else
+			verdict = "TIMEOUT_NO_HS2";
+	} else {
+		verdict = s->hs1_received ? "HS1_PASS" :
+			  (s->early_fault ? "EARLY_MD_FAULT" : "TIMEOUT_NO_HS1");
 	}
 
-	if (clks_enabled) {
-		p1b_s2_reset_ccif0_hw(rst_ccif, ap_ccif0, md_ccif0, false);
-		clk_bulk_disable_unprepare(ARRAY_SIZE(clk_names), clks);
-	}
+	dev_info(dev, "%s: final verdict=%s elapsed=%ums BOOT_STATS=(0x%08x,0x%08x)\n",
+		 s->tag, verdict,
+		 s->md_let_go_done ?
+		 jiffies_to_msecs(jiffies - s->start_jiffies) : 0,
+		 stats0, stats1);
+	if (include_s3_diag)
+		dev_info(dev, "%s: traffic rpc_req=%u rpc_rep=%u fs_req=%u fs_rep=%u other_rx=%u\n",
+			 s->tag, s->rpc_req_cnt, s->rpc_reply_cnt,
+			 s->fs ? s->fs->req_cnt : 0U,
+			 s->fs ? s->fs->reply_cnt : 0U,
+			 s->other_rx_cnt);
+	dev_info(dev, "%s: SPM PCM_REG13=0x%08x(apsrc=%u sleep_n=%u) AP_MDSRC_REQ=0x%08x pwr_sta=(0x%08x,0x%08x)\n",
+		 s->tag, r13, !!(r13 & BIT(3)), !!(r13 & BIT(14)), mdsrc,
+		 pwr_sta, pwr_sta2);
+	dev_info(dev, "%s: IRQs ccif0=%d(sp=%d) ccif0_ex=%d(sp=%d) wdt=%d rx_mask=0x%08x ex_mask=0x%08x\n",
+		 s->tag,
+		 atomic_read(&s->ctx->ccif0_irq_cnt),
+		 atomic_read(&s->ctx->ccif0_spurious_cnt),
+		 atomic_read(&s->ctx->ccif0_ex_irq_cnt),
+		 atomic_read(&s->ctx->ccif0_ex_spurious_cnt),
+		 atomic_read(&s->ctx->wdt_irq_cnt),
+		 atomic_read(&s->ctx->ccif_rx_mask),
+		 atomic_read(&s->ctx->ccif_ex_mask));
+	dev_info(dev, "%s: AP_CCIF0 CON=0x%x BUSY=0x%x START=0x%x RCHNUM=0x%x ACK=0x%x\n",
+		 s->tag,
+		 readl(s->ap_ccif0 + APCCIF_CON),
+		 readl(s->ap_ccif0 + APCCIF_BUSY),
+		 readl(s->ap_ccif0 + APCCIF_START),
+		 readl(s->ap_ccif0 + APCCIF_RCHNUM),
+		 readl(s->ap_ccif0 + APCCIF_ACK));
+	dev_info(dev, "%s: MD_CCIF0 CON=0x%x BUSY=0x%x START=0x%x RCHNUM=0x%x ACK=0x%x\n",
+		 s->tag,
+		 readl(s->md_ccif0 + APCCIF_CON),
+		 readl(s->md_ccif0 + APCCIF_BUSY),
+		 readl(s->md_ccif0 + APCCIF_START),
+		 readl(s->md_ccif0 + APCCIF_RCHNUM),
+		 readl(s->md_ccif0 + APCCIF_ACK));
+	p1b_s2_dump_emi_mpu_status(dev, s->cen_emi, "post");
 
-	if (vmodem_enabled)
-		regulator_disable(vmodem);
+	/* Snapshot CCIF0 SRAM head + tail bootup trace */
+	ccif_sram_read_aligned32(s->ap_ccif0, 0, s->sram_snap,
+				 APCCIF_SRAM_WORDS);
+	if (!s->hs1_received || include_s3_diag)
+		print_hex_dump(KERN_INFO, "rmx3171_md1_probe: ccif_sram_head: ",
+			       DUMP_PREFIX_OFFSET, 16, 4, s->sram_snap, 64,
+			       true);
+	print_hex_dump(KERN_INFO, "rmx3171_md1_probe: ccif_sram_tail: ",
+		       DUMP_PREFIX_OFFSET, 16, 4,
+		       (const u8 *)s->sram_snap + APCCIF_SRAM_SIZE - 80, 80,
+		       true);
 
-	if (topckgen_cleared) {
-		regmap_update_bits(topckgen, TOPCKGEN_CLK_MODE,
-				   BIT(8) | BIT(9), topckgen_orig);
-		regmap_read(topckgen, TOPCKGEN_CLK_MODE, &val);
-		dev_info(dev, "p1b_s2: restored TOPCKGEN[0x0]=0x%08x\n", val);
-	}
+	/* Snapshot non-cacheable SMEM debug headers (MDCCCI_DBG & MDSS_DBG) */
+	print_hex_dump(KERN_INFO, "rmx3171_md1_probe: smem_mdccci_dbg: ",
+		       DUMP_PREFIX_OFFSET, 16, 4,
+		       (const u8 *)s->smem_nc + MD_SMEM_MDCCCI_DBG_OFF, 64,
+		       true);
+	print_hex_dump(KERN_INFO, "rmx3171_md1_probe: smem_mdss_dbg: ",
+		       DUMP_PREFIX_OFFSET, 16, 4,
+		       (const u8 *)s->smem_nc + MD_SMEM_MDSS_DBG_OFF, 64,
+		       true);
+	if (include_s3_diag)
+		print_hex_dump(KERN_INFO, "rmx3171_md1_probe: smem_md_rt: ",
+			       DUMP_PREFIX_OFFSET, 16, 4,
+			       (const u8 *)s->smem_nc + MD_SMEM_MD_RUNTIME_OFF,
+			       128, true);
+}
 
-	kfree(sram_snap);
-	kfree(ctx);
-	if (smem_nc)
-		memunmap(smem_nc);
-	if (cen_emi)
-		iounmap(cen_emi);
-	if (md1_cfg)
-		iounmap(md1_cfg);
-	if (pmic_pdev)
-		put_device(&pmic_pdev->dev);
+static int run_stage5_p1b_s2(struct platform_device *pdev)
+{
+	struct rmx3171_md1_session *s;
+	unsigned int timeout_ms = clamp(p1b_s2_timeout_ms, P1B_S2_HS1_MIN_MS,
+					P1B_S2_HS1_MAX_MS);
+	int ret;
 
+	dev_info(&pdev->dev,
+		 "=== Stage 5: Phase 1B Step 2 MD1 bring-up & AP_CCIF0 HS1 (SIM-less, timeout=%u ms) ===\n",
+		 timeout_ms);
+
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+
+	s->pdev = pdev;
+	s->dev = &pdev->dev;
+	s->tag = "p1b_s2";
+	s->smem_map_size = SZ_64K;
+
+	ret = md1_session_prepare_and_preflight(s, false);
+	if (ret)
+		goto out;
+
+	ret = md1_session_power_on_and_let_go(s);
+	if (!ret)
+		md1_session_wait_hs1(s, timeout_ms);
+
+	md1_session_dump_diag(s, false);
+
+out:
 	/*
 	 * On non-zero probe return the driver core skips .remove(), so balance
 	 * pm_runtime_enable() here before returning.
 	 */
-	if (ret)
-		pm_runtime_disable(dev);
-
+	md1_session_teardown(s, ret != 0);
+	kfree(s);
 	return ret;
+}
 
-err_pm_disable:
-	pm_runtime_disable(dev);
+static int run_stage6_p1b_s3(struct platform_device *pdev)
+{
+	struct rmx3171_md1_session *s;
+	unsigned int hs1_ms = clamp(p1b_s2_timeout_ms, P1B_S2_HS1_MIN_MS,
+				    P1B_S2_HS1_MAX_MS);
+	unsigned int hs2_ms = clamp(p1b_s3_timeout_ms, P1B_S3_HS2_MIN_MS,
+				    P1B_S3_HS2_MAX_MS);
+	u8 *rx_buf = NULL;
+	unsigned long deadline;
+	int ret;
+
+	dev_info(&pdev->dev,
+		 "=== Stage 6: Phase 1B Step 3 AP Runtime Data V2, CCIF0 RPC/FS Stub & HS2 (SIM-less, zero eMMC, hs1=%u ms, hs2=%u ms) ===\n",
+		 hs1_ms, hs2_ms);
+
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+
+	s->pdev = pdev;
+	s->dev = &pdev->dev;
+	s->tag = "p1b_s3";
+	s->smem_map_size = MD_SMEM_NCACHE_ACTIVE_END;
+
+	s->fs = shadow_fs_alloc();
+	rx_buf = kvmalloc(4096, GFP_KERNEL);
+	if (!s->fs || !rx_buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	ret = md1_session_prepare_and_preflight(s, true);
+	if (ret)
+		goto out;
+
+	ret = md1_session_power_on_and_let_go(s);
+	if (ret)
+		goto dump;
+
+	md1_session_wait_hs1(s, hs1_ms);
+	if (!s->hs1_received || s->early_fault)
+		goto dump;
+
+	/* Verify HS1 magic before answering */
+	if (s->sram_snap[4] != MD_FEATURE_QUERY_PATTERN ||
+	    s->sram_snap[21] != MD_FEATURE_QUERY_PATTERN) {
+		dev_err(s->dev, "%s: HS1 pattern mismatch (head=0x%08x tail=0x%08x); aborting RT reply\n",
+			s->tag, s->sram_snap[4], s->sram_snap[21]);
+		ret = -EBADMSG;
+		goto dump;
+	}
+
+	ret = md1_prepare_and_send_runtime_data(s);
+	if (ret)
+		goto dump;
+
+	/* Bounded HS2 event loop servicing CCIF0 Q0..Q6 (RPC Q1, FS Q4) + D2H_SRAM */
+	deadline = jiffies + msecs_to_jiffies(hs2_ms);
+	while (time_before(jiffies, deadline)) {
+		u32 pending, ex_mask, wdt_cnt, live_rchnum, q;
+		unsigned int elapsed_ms;
+
+		wait_for_completion_timeout(&s->ctx->ev_comp,
+					    msecs_to_jiffies(20));
+		elapsed_ms = jiffies_to_msecs(jiffies - s->start_jiffies);
+		md1_session_poll_boot_stats(s);
+
+		/* Direct poll fallback for any un-ACKed hardware bits */
+		live_rchnum = readl(s->ap_ccif0 + APCCIF_RCHNUM);
+		if (live_rchnum) {
+			atomic_or(live_rchnum, &s->ctx->ccif_rx_mask);
+			if (live_rchnum & 0xffff0000U)
+				atomic_or(live_rchnum & 0xffff0000U,
+					  &s->ctx->ccif_ex_mask);
+			writel(live_rchnum, s->ap_ccif0 + APCCIF_ACK);
+		}
+
+		/* Atomically consume all lower-16 pending bits (Q0..Q7 + D2H_SRAM) */
+		pending = (u32)atomic_fetch_andnot(0x0000ffffU,
+						   &s->ctx->ccif_rx_mask);
+		ex_mask = atomic_read(&s->ctx->ccif_ex_mask);
+		wdt_cnt = atomic_read(&s->ctx->wdt_irq_cnt);
+
+		/* Drain CCIF0 normal ringqueues (Q0..Q6); also probe Q1/Q4 on every tick */
+		for (q = 0; q < 7; q++) {
+			if ((pending & BIT(q)) || q == 1 || q == 4)
+				md1_drain_ringq(s, q, rx_buf, 4096);
+		}
+
+		/* Check D2H_SRAM (bit 15) for HS2 (rsv != 0x5555ffff) */
+		if (pending & BIT(CCIF_D2H_SRAM_BIT)) {
+			u32 d0, d1, w2, rsv;
+
+			ccif_sram_read_aligned32(s->ap_ccif0, 0, s->sram_snap,
+						 APCCIF_SRAM_WORDS);
+			d0 = s->sram_snap[0];
+			d1 = s->sram_snap[1];
+			w2 = s->sram_snap[2];
+			rsv = s->sram_snap[3];
+
+			dev_info(s->dev, "%s: +%ums D2H_SRAM d0=0x%08x d1=0x%08x ch=%u seq=%u rsv=0x%08x\n",
+				 s->tag, elapsed_ms, d0, d1, w2 & 0xffffU,
+				 (w2 >> 16) & 0x7fffU, rsv);
+			if (d1 == MD_INIT_START_BOOT && rsv != MD_INIT_CHK_ID) {
+				s->hs2_received = true;
+				dev_info(s->dev, "%s: +%ums AP_CCIF0 HS2 (MD_INIT_BOOT_READY) RECEIVED!\n",
+					 s->tag, elapsed_ms);
+				break;
+			}
+		}
+
+		if (wdt_cnt || (ex_mask & BIT(CCIF_D2H_EX_INIT_BIT)) ||
+		    (ex_mask & BIT(CCIF_D2H_SEQ_ERR_BIT))) {
+			s->early_fault = true;
+			dev_warn(s->dev, "%s: +%ums MD exception/WDT/seq_err (wdt=%u ex_mask=0x%08x)\n",
+				 s->tag, elapsed_ms, wdt_cnt, ex_mask);
+			break;
+		}
+	}
+
+dump:
+	md1_session_dump_diag(s, true);
+
+out:
+	kvfree(rx_buf);
+	md1_session_teardown(s, ret != 0);
+	kfree(s);
 	return ret;
 }
 
@@ -1768,6 +4159,9 @@ static int rmx3171_md1_pd_probe(struct platform_device *pdev)
 	void __iomem *cldma_ao, *ap_ccif0;
 	struct clk *clk_cldma, *clk_ccif_ap, *clk_ccif_md;
 	int ret;
+
+	if (test_p1b_s3)
+		return run_stage6_p1b_s3(pdev);
 
 	if (test_p1b_s2)
 		return run_stage5_p1b_s2(pdev);
@@ -1873,18 +4267,22 @@ static struct platform_driver rmx3171_md1_pd_driver = {
 
 static int __init rmx3171_md1_probe_init(void)
 {
+	int pd_stages = (test_pd ? 1 : 0) + (test_p1b_s2 ? 1 : 0) +
+			(test_p1b_s3 ? 1 : 0);
 	int ret;
 
-	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d)\n",
-		test_tags, test_smc, test_pd, test_p1b_ro, test_p1b_s2);
+	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d)\n",
+		test_tags, test_smc, test_pd, test_p1b_ro, test_p1b_s2,
+		test_p1b_s3);
 
-	if (!test_tags && !test_smc && !test_pd && !test_p1b_ro && !test_p1b_s2) {
+	if (!test_tags && !test_smc && !test_pd && !test_p1b_ro &&
+	    !test_p1b_s2 && !test_p1b_s3) {
 		pr_info("idle load (all test_* params 0); nothing executed\n");
 		return 0;
 	}
 
-	if (test_pd && test_p1b_s2) {
-		pr_err("test_pd and test_p1b_s2 are mutually exclusive; run one stage at a time\n");
+	if (pd_stages > 1) {
+		pr_err("test_pd, test_p1b_s2, and test_p1b_s3 are mutually exclusive; run one stage at a time\n");
 		return -EINVAL;
 	}
 
@@ -1900,11 +4298,11 @@ static int __init rmx3171_md1_probe_init(void)
 	if (test_p1b_ro)
 		run_stage4_p1b_ro();
 
-	if (test_pd || test_p1b_s2) {
+	if (pd_stages == 1) {
 		ret = platform_driver_register(&rmx3171_md1_pd_driver);
 		if (ret) {
 			pr_err("stage%u: platform_driver_register failed: %d\n",
-			       test_p1b_s2 ? 5U : 3U, ret);
+			       test_p1b_s3 ? 6U : (test_p1b_s2 ? 5U : 3U), ret);
 			return ret;
 		}
 		pd_drv_registered = true;
