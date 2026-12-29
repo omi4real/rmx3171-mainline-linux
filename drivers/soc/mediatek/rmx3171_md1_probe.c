@@ -91,17 +91,28 @@
 #define INFRA_AO_MD1_REMAP_LOCK_BIT	BIT(16)
 
 #define TOPCKGEN_CLK_MODE		0x0
+#define SPM_POWERON_CONFIG_EN		0x000
+#define SPM_PROJECT_CODE		(0x0b16U << 16)
+#define SPM_BCLK_CG_EN			BIT(0)
+#define SPM_MD_BCLK_CG_EN		BIT(1)
 #define SPM_PCM_REG13_DATA		0x134
 #define SPM_PWR_STATUS			0x180
 #define SPM_PWR_STATUS_2ND		0x184
 #define SPM_MD1_PWR_CON			0x320
 #define SPM_AP_MDSRC_REQ		0x430
 
+#define SLEEP_REG_MD_BASE_PHYS		0x1000f000ULL
+#define SLEEP_REG_MD_SIZE		0x1000UL
+#define SLEEP_REG_MD_VMODEM_CMD(n)	((n) * 4U) /* MD_SPM_DVFS_CMD16..19 */
+
 #define MT6358_RTC_SPAR0		0x05b8
 #define MT6358_RTC_XTAL_EXIST_BIT	BIT(6)
 #define MT6358_DCXO_CW23		0x07be
 #define MT6358_BUCK_VMODEM_DBG0		0x159e
 #define MT6358_BUCK_VMODEM_ELR0		0x15a6
+#define MT6358_VMODEM_BOOT_UV		750000
+#define MT6358_VMODEM_MIN_SAFE_UV	700000
+#define MT6358_VMODEM_BOOT_VOSEL	0x28U /* 500000 + 0x28 * 6250 = 750000 uV */
 
 /* Phase 1B Step 2/3 MD1 bring-up, AP_CCIF0 HS1/HS2, RPC & FS constants (verified stock 4.14) */
 #define MD_SMEM_NCACHE_EXPECTED_ADDR	0x72000000ULL
@@ -113,9 +124,17 @@
 #define MD_SMEM_CACHE_MD_BASE		0x4e000000U
 
 #define MD_SMEM_MDCCCI_DBG_OFF		0x0000U
+#define MD_SMEM_MDCCCI_DBG_SIZE		0x01d0U
 #define MD_SMEM_MDSS_DBG_OFF		0x0800U
 #define MD_SMEM_MDSS_DBG_SIZE		0x2800U
 #define MD_SMEM_MDSS_DBG_MD_PA		0x40000800U
+#define MD_SMEM_EMM_C0_TRACE_OFF	0x2400U
+#define MD_SMEM_EMM_C1_TRACE_OFF	0x2700U
+#define MD_SMEM_EMM_TRACE_ENTRIES	96U /* 96 * 8B = 0x300 */
+#define MD_SMEM_EX_LOG_OFF		0x3000U
+#define MD_SMEM_EX_LOG_SIZE		0x8000U
+#define MD_SMEM_EX_LOG_SENTINEL0	0x62939487U
+#define MD_SMEM_EX_LOG_SENTINEL1	0xdead6293U
 #define MD_SMEM_RUNTIME_DATA_OFF	0x0000e800U
 #define MD_SMEM_AP_RUNTIME_SIZE		0x0800U
 #define MD_SMEM_MD_RUNTIME_OFF		0x0000f000U
@@ -479,6 +498,7 @@ struct rmx3171_md1_session {
 	void __iomem *md_ccif0;
 	void __iomem *md1_cfg;
 	void __iomem *cen_emi;
+	void __iomem *sleep_reg_md;
 	void *smem_nc;
 	struct p1b_s2_ctx *ctx;
 	u32 *sram_snap;
@@ -492,12 +512,14 @@ struct rmx3171_md1_session {
 
 	bool pm_enabled;
 	bool topckgen_cleared;
+	bool spm_md_bclk_set;
 	bool md1_powered;
 	bool md_let_go_done;
 	bool hs1_received;
 	bool hs2_received;
 	bool early_fault;
 	u32 topckgen_orig;
+	u32 spm_cfg_orig;
 	unsigned long start_jiffies;
 	u32 prev_s0;
 	u32 prev_s1;
@@ -3387,8 +3409,25 @@ static void md1_session_teardown(struct rmx3171_md1_session *s,
 	}
 
 	if (s->vmodem_enabled) {
+		if (s->vmodem &&
+		    regulator_get_voltage(s->vmodem) < MT6358_VMODEM_BOOT_UV) {
+			int vret = regulator_set_voltage(s->vmodem,
+							 MT6358_VMODEM_BOOT_UV,
+							 800000);
+			dev_info(s->dev, "%s: teardown: restored vmodem to %d uV (ret=%d)\n",
+				 s->tag, regulator_get_voltage(s->vmodem), vret);
+		}
 		regulator_disable(s->vmodem);
 		s->vmodem_enabled = false;
+	}
+
+	if (s->spm_md_bclk_set) {
+		regmap_write(s->scpsys, SPM_POWERON_CONFIG_EN,
+			     SPM_PROJECT_CODE | (s->spm_cfg_orig & 0xffffU));
+		regmap_read(s->scpsys, SPM_POWERON_CONFIG_EN, &val);
+		dev_info(s->dev, "%s: restored SPM[0x000]=0x%08x\n",
+			 s->tag, val);
+		s->spm_md_bclk_set = false;
 	}
 
 	if (s->topckgen_cleared) {
@@ -3411,6 +3450,10 @@ static void md1_session_teardown(struct rmx3171_md1_session *s,
 	if (s->smem_nc) {
 		memunmap(s->smem_nc);
 		s->smem_nc = NULL;
+	}
+	if (s->sleep_reg_md) {
+		iounmap(s->sleep_reg_md);
+		s->sleep_reg_md = NULL;
 	}
 	if (s->cen_emi) {
 		iounmap(s->cen_emi);
@@ -3621,12 +3664,13 @@ static int md1_session_prepare_and_preflight(struct rmx3171_md1_session *s,
 
 	s->md1_cfg = ioremap(MD1_CFG_BASE_PHYS, MD1_CFG_SIZE);
 	s->cen_emi = ioremap(CEN_EMI_BASE_PHYS, CEN_EMI_SIZE);
+	s->sleep_reg_md = ioremap(SLEEP_REG_MD_BASE_PHYS, SLEEP_REG_MD_SIZE);
 	s->smem_nc = memremap(MD_SMEM_NCACHE_EXPECTED_ADDR, s->smem_map_size,
 			      MEMREMAP_WC);
 	s->ctx = kzalloc(sizeof(*s->ctx), GFP_KERNEL);
 	s->sram_snap = kcalloc(APCCIF_SRAM_WORDS, sizeof(u32), GFP_KERNEL);
-	if (!s->md1_cfg || !s->cen_emi || !s->smem_nc || !s->ctx ||
-	    !s->sram_snap)
+	if (!s->md1_cfg || !s->cen_emi || !s->sleep_reg_md || !s->smem_nc ||
+	    !s->ctx || !s->sram_snap)
 		return -ENOMEM;
 
 	s->ctx->dev = dev;
@@ -3716,6 +3760,9 @@ static int md1_session_power_on_and_let_go(struct rmx3171_md1_session *s)
 	void __iomem *md_pll = NULL, *md_clksw = NULL;
 	void __iomem *md_rgu = NULL, *md_boot_page = NULL;
 	u32 val = 0, dcxo_cw23 = 0, pwr_sta = 0, pwr_sta2 = 0, md1_pwr_con = 0;
+	u32 vmodem_elr0 = 0, vmodem_dbg0 = 0;
+	u32 sleep_cmd[4], sleep_cmd_after[4];
+	int vuv = 0, i;
 	int ret;
 
 	/* Stock-verified md_cd_power_on() */
@@ -3726,6 +3773,10 @@ static int md1_session_power_on_and_let_go(struct rmx3171_md1_session *s)
 	dev_info(dev, "%s: TOPCKGEN[0x0] 0x%08x -> 0x%08x\n",
 		 s->tag, s->topckgen_orig, val);
 
+	/*
+	 * VMODEM guard (stock vmd1_pmic_setting_on() equivalent): ensure BUCK_VMODEM
+	 * (VMD1) is >= 700 mV before releasing MD1 so DSP_Init() cannot brown out.
+	 */
 	if (s->vmodem) {
 		ret = regulator_enable(s->vmodem);
 		if (ret) {
@@ -3734,9 +3785,94 @@ static int md1_session_power_on_and_let_go(struct rmx3171_md1_session *s)
 			return ret;
 		}
 		s->vmodem_enabled = true;
-		dev_info(dev, "%s: vmodem enabled=%d voltage_uv=%d\n",
-			 s->tag, regulator_is_enabled(s->vmodem),
-			 regulator_get_voltage(s->vmodem));
+		vuv = regulator_get_voltage(s->vmodem);
+		if (s->pmic_rm) {
+			regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_ELR0,
+				    &vmodem_elr0);
+			regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_DBG0,
+				    &vmodem_dbg0);
+		}
+		if (vuv < MT6358_VMODEM_MIN_SAFE_UV) {
+			ret = regulator_set_voltage(s->vmodem,
+						    MT6358_VMODEM_BOOT_UV,
+						    800000);
+			if (ret)
+				dev_warn(dev, "%s: vmodem boost from %d uV failed: %d\n",
+					 s->tag, vuv, ret);
+			usleep_range(500, 1000);
+			vuv = regulator_get_voltage(s->vmodem);
+			if (s->pmic_rm) {
+				regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_ELR0,
+					    &vmodem_elr0);
+				regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_DBG0,
+					    &vmodem_dbg0);
+			}
+		}
+		dev_info(dev, "%s: vmodem enabled=%d voltage_uv=%d ELR0=0x%04x DBG0=0x%04x\n",
+			 s->tag, regulator_is_enabled(s->vmodem), vuv,
+			 vmodem_elr0, vmodem_dbg0);
+	} else if (s->pmic_rm) {
+		regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_ELR0, &vmodem_elr0);
+		regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_DBG0, &vmodem_dbg0);
+		vuv = 500000 + (int)(vmodem_elr0 & 0x7fU) * 6250;
+		if (vuv < MT6358_VMODEM_MIN_SAFE_UV) {
+			regmap_update_bits(s->pmic_rm, MT6358_BUCK_VMODEM_ELR0,
+					   0x7fU, MT6358_VMODEM_BOOT_VOSEL);
+			usleep_range(500, 1000);
+			regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_ELR0,
+				    &vmodem_elr0);
+			regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_DBG0,
+				    &vmodem_dbg0);
+			vuv = 500000 + (int)(vmodem_elr0 & 0x7fU) * 6250;
+		}
+		dev_info(dev, "%s: vmodem(pmic_rm) voltage_uv=%d ELR0=0x%04x DBG0=0x%04x\n",
+			 s->tag, vuv, vmodem_elr0, vmodem_dbg0);
+	}
+
+	/*
+	 * Enable SPM_POWERON_CONFIG_EN BIT(1) (MD_BCLK_CG_EN), matching BL31
+	 * spm_register_init (0x0b160003). BL31 spmc_init later clears BIT(1) to
+	 * 0x0b160001; stock 4.14 restores it via helio_dvfsrc_probe() ->
+	 * spm_dvfs_pwrap_cmd(). Without BIT(1), MD1 ptp_update_SPM_table() bails
+	 * out and ptp_application_flow() writes 0x00 (500 mV) to VMODEM_ELR0.
+	 */
+	regmap_read(s->scpsys, SPM_POWERON_CONFIG_EN, &s->spm_cfg_orig);
+	regmap_write(s->scpsys, SPM_POWERON_CONFIG_EN,
+		     SPM_PROJECT_CODE | (s->spm_cfg_orig & 0xffffU) |
+		     SPM_BCLK_CG_EN | SPM_MD_BCLK_CG_EN);
+	s->spm_md_bclk_set = true;
+	regmap_read(s->scpsys, SPM_POWERON_CONFIG_EN, &val);
+	dev_info(dev, "%s: SPM[0x000] POWERON_CONFIG_EN 0x%08x -> 0x%08x (md_bclk_en=%u)\n",
+		 s->tag, s->spm_cfg_orig, val, !!(val & SPM_MD_BCLK_CG_EN));
+
+	/*
+	 * Defensively pre-seed sleep_reg_md MD_SPM_DVFS_CMD16..19 (+0x00..+0x0c)
+	 * with 0x15a60028 (750 mV) if slot 2 low byte is 0. When SPM[0x000]
+	 * MD_BCLK_CG_EN=1, MD1 ptp_update_SPM_table() overwrites these with its
+	 * efuse-tightened gears (0x16, 0x18, 0x24, 0x24); if BIT(1) were ever
+	 * blocked, this seed prevents ptp_application_flow() slamming VMODEM to 500 mV.
+	 */
+	for (i = 0; i < 4; i++)
+		sleep_cmd[i] = readl(s->sleep_reg_md +
+				     SLEEP_REG_MD_VMODEM_CMD(i));
+	if ((sleep_cmd[2] & 0xffU) == 0) {
+		u32 seed = (MT6358_BUCK_VMODEM_ELR0 << 16) |
+			   MT6358_VMODEM_BOOT_VOSEL;
+
+		for (i = 0; i < 4; i++)
+			writel(seed, s->sleep_reg_md +
+			       SLEEP_REG_MD_VMODEM_CMD(i));
+		for (i = 0; i < 4; i++)
+			sleep_cmd_after[i] = readl(s->sleep_reg_md +
+						   SLEEP_REG_MD_VMODEM_CMD(i));
+		dev_info(dev, "%s: sleep_reg_md[0x00..0x0c] pre=(0x%08x 0x%08x 0x%08x 0x%08x) seeded -> 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 s->tag, sleep_cmd[0], sleep_cmd[1], sleep_cmd[2],
+			 sleep_cmd[3], sleep_cmd_after[0], sleep_cmd_after[1],
+			 sleep_cmd_after[2], sleep_cmd_after[3]);
+	} else {
+		dev_info(dev, "%s: sleep_reg_md[0x00..0x0c] already set: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 s->tag, sleep_cmd[0], sleep_cmd[1], sleep_cmd[2],
+			 sleep_cmd[3]);
 	}
 
 	if (s->pmic_rm) {
@@ -3888,6 +4024,150 @@ static void md1_session_wait_hs1(struct rmx3171_md1_session *s,
 	}
 }
 
+static void md1_dump_emm_trace(struct rmx3171_md1_session *s, u32 off,
+			       const char *name)
+{
+	struct {
+		u32 idx;
+		u32 step;
+		u32 ts;
+	} last[8];
+	const u8 *base = s->smem_nc;
+	u32 i, total = 0, pos = 0, count, start;
+	char line[160];
+	int len = 0;
+
+	for (i = 0; i < MD_SMEM_EMM_TRACE_ENTRIES; i++) {
+		u32 step = get_unaligned_le32(base + off + i * 8U);
+		u32 ts = get_unaligned_le32(base + off + i * 8U + 4U);
+
+		if (step || ts) {
+			last[pos].idx = i;
+			last[pos].step = step;
+			last[pos].ts = ts;
+			pos = (pos + 1U) & 7U;
+			total++;
+		}
+	}
+
+	if (!total) {
+		dev_info(s->dev, "%s: %s entries=0\n", s->tag, name);
+		return;
+	}
+
+	count = min(total, 8U);
+	start = (total >= 8U) ? pos : 0U;
+	for (i = 0; i < count; i++) {
+		u32 slot = (start + i) & 7U;
+
+		len += scnprintf(line + len, sizeof(line) - len,
+				 "%s[%u]=0x%x@0x%x", i ? " " : "",
+				 last[slot].idx, last[slot].step,
+				 last[slot].ts);
+	}
+	dev_info(s->dev, "%s: %s entries=%u last%u: %s\n",
+		 s->tag, name, total, count, line);
+}
+
+static void md1_dump_smem_diag_summary(struct rmx3171_md1_session *s,
+				       bool dump_emm_ex)
+{
+	const u8 *base = s->smem_nc;
+	u32 vmodem_elr0 = 0, vmodem_dbg0 = 0, spm_cfg = 0;
+	u32 sleep_cmd[4] = {};
+	int vuv = -1;
+	u32 i, nz = 0;
+	char line[140];
+	int len = 0;
+
+	if (s->vmodem)
+		vuv = regulator_get_voltage(s->vmodem);
+	if (s->pmic_rm) {
+		regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_ELR0, &vmodem_elr0);
+		regmap_read(s->pmic_rm, MT6358_BUCK_VMODEM_DBG0, &vmodem_dbg0);
+		if (vuv < 0)
+			vuv = 500000 + (int)(vmodem_elr0 & 0x7fU) * 6250;
+	}
+	if (s->scpsys)
+		regmap_read(s->scpsys, SPM_POWERON_CONFIG_EN, &spm_cfg);
+	if (s->sleep_reg_md) {
+		for (i = 0; i < 4; i++)
+			sleep_cmd[i] = readl(s->sleep_reg_md +
+					     SLEEP_REG_MD_VMODEM_CMD(i));
+	}
+	dev_info(s->dev, "%s: post power VMODEM=%d uV ELR0=0x%04x DBG0=0x%04x SPM[0x000]=0x%08x sleep_reg_md=(0x%08x 0x%08x 0x%08x 0x%08x)\n",
+		 s->tag, vuv, vmodem_elr0, vmodem_dbg0, spm_cfg,
+		 sleep_cmd[0], sleep_cmd[1], sleep_cmd[2], sleep_cmd[3]);
+
+	if (!base || s->smem_map_size < MD_SMEM_MDCCCI_DBG_OFF + MD_SMEM_MDCCCI_DBG_SIZE)
+		return;
+
+	/* Compact summary of non-zero 32-bit words in smem_mdccci_dbg (capped at 24 words) */
+	for (i = 0; i < MD_SMEM_MDCCCI_DBG_SIZE && nz < 24U; i += 4U) {
+		u32 w = get_unaligned_le32(base + MD_SMEM_MDCCCI_DBG_OFF + i);
+
+		if (!w)
+			continue;
+		len += scnprintf(line + len, sizeof(line) - len,
+				 "%s+0x%03x=0x%08x", (nz % 6U) ? " " : "", i, w);
+		nz++;
+		if ((nz % 6U) == 0U) {
+			dev_info(s->dev, "%s: mdccci_dbg: %s\n", s->tag, line);
+			len = 0;
+		}
+	}
+	if (len)
+		dev_info(s->dev, "%s: mdccci_dbg: %s\n", s->tag, line);
+	else if (!nz)
+		dev_info(s->dev, "%s: mdccci_dbg: all zero\n", s->tag);
+
+	if (!dump_emm_ex || s->smem_map_size < MD_SMEM_EX_LOG_OFF + MD_SMEM_EX_LOG_SIZE)
+		return;
+
+	md1_dump_emm_trace(s, MD_SMEM_EMM_C0_TRACE_OFF, "EMM_C0");
+	md1_dump_emm_trace(s, MD_SMEM_EMM_C1_TRACE_OFF, "EMM_C1");
+
+	{
+		u32 w0 = get_unaligned_le32(base + MD_SMEM_EX_LOG_OFF);
+		u32 w1 = get_unaligned_le32(base + MD_SMEM_EX_LOG_OFF + 4U);
+		u32 w2 = get_unaligned_le32(base + MD_SMEM_EX_LOG_OFF + 8U);
+		u32 w3 = get_unaligned_le32(base + MD_SMEM_EX_LOG_OFF + 12U);
+		bool sentinel = (w0 == MD_SMEM_EX_LOG_SENTINEL0 &&
+				 w1 == MD_SMEM_EX_LOG_SENTINEL1);
+
+		dev_info(s->dev, "%s: EX_LOG head=(0x%08x 0x%08x 0x%08x 0x%08x) sentinel=%s\n",
+			 s->tag, w0, w1, w2, w3,
+			 sentinel ? "UNTOUCHED" : "MODIFIED");
+		if (!sentinel) {
+			u32 runs = 0, run_start = 0, run_len = 0;
+			char sbuf[97];
+
+			for (i = 0; i <= MD_SMEM_EX_LOG_SIZE && runs < 2U; i++) {
+				u8 c = (i < MD_SMEM_EX_LOG_SIZE) ?
+				       base[MD_SMEM_EX_LOG_OFF + i] : 0;
+
+				if (c >= 0x20 && c <= 0x7e) {
+					if (!run_len)
+						run_start = i;
+					if (run_len < sizeof(sbuf) - 1U)
+						sbuf[run_len] = (char)c;
+					run_len++;
+				} else {
+					if (run_len >= 6U) {
+						u32 copy_len = min(run_len,
+								   (u32)(sizeof(sbuf) - 1U));
+						sbuf[copy_len] = '\0';
+						dev_info(s->dev, "%s: EX_LOG str@+0x%04x: '%s'\n",
+							 s->tag, run_start, sbuf);
+						runs++;
+					}
+					run_len = 0;
+				}
+			}
+		}
+	}
+}
+
 static void md1_session_dump_diag(struct rmx3171_md1_session *s,
 				  bool include_s3_diag)
 {
@@ -3981,6 +4261,9 @@ static void md1_session_dump_diag(struct rmx3171_md1_session *s,
 			       DUMP_PREFIX_OFFSET, 16, 4,
 			       (const u8 *)s->smem_nc + MD_SMEM_MD_RUNTIME_OFF,
 			       128, true);
+
+	md1_dump_smem_diag_summary(s, include_s3_diag &&
+				   (!s->hs2_received || s->early_fault));
 }
 
 static int run_stage5_p1b_s2(struct platform_device *pdev)
