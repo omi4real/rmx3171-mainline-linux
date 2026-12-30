@@ -93,6 +93,7 @@ config MTK_RMX3171_MD1_PROBE
 	tristate "RMX3171 MT6768 MD1 opt-in read-only probe"
 	depends on ARCH_MEDIATEK && OF && ARM64
 	depends on WWAN || WWAN=n
+	select FW_LOADER
 	default n
 	help
 	  Build a manual-load diagnostic module for inspecting the LK CCCI

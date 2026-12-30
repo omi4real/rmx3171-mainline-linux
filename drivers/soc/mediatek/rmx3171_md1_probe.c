@@ -16,6 +16,7 @@
 #include <linux/completion.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -294,14 +295,30 @@
 #define MD_FS_CMPT_OP_READ		BIT(3)
 #define MD_FS_CMPT_OP_CLOSE		BIT(4)
 
-#define SHADOW_FS_MAX_DIRS		64U
+#define MD_FS_FILE_TYPE			0x00000004U
+#define MD_FS_DIR_TYPE			0x00000008U
+#define MD_FS_RECURSIVE_TYPE		0x00000010U
+
+#define SHADOW_FS_ROOT_DIR_COUNT	3U /* Z:\, X:\, Y:\ */
+#define SHADOW_FS_MAX_DIRS		128U
 #define SHADOW_FS_MAX_FILES		1024U
-#define SHADOW_FS_MAX_FDS		32U
-#define SHADOW_FS_MAX_PATH		192U
-#define SHADOW_FS_MAX_FILE_SIZE		(64U * 1024U)
-#define SHADOW_FS_MAX_TOTAL_BYTES	(8U * 1024U * 1024U)
+#define SHADOW_FS_MAX_FDS		64U
+#define SHADOW_FS_MAX_FINDS		16U
+#define SHADOW_FS_MAX_PATH		256U
+#define SHADOW_FS_DOS_ENTRY_LEN		52U
+#define SHADOW_FS_MAX_FILE_SIZE		(512U * 1024U)
+#define SHADOW_FS_MAX_TOTAL_BYTES	(12U * 1024U * 1024U)
 #define SHADOW_FS_VERBOSE_LOG_LIMIT	128U
 #define CCIF_RB_TX_WAIT_MS		200U
+
+#define RMXNVRAM_FW_NAME		"rmx3171-md1-nvram.bin"
+#define RMXNVRAM_MAGIC			"RMXNVRAM"
+#define RMXNVRAM_MAGIC_LEN		8U
+#define RMXNVRAM_VERSION		1U
+#define RMXNVRAM_HDR_LEN		16U
+#define RMXNVRAM_ENTRY_HDR_LEN		8U
+#define RMXNVRAM_MAX_ENTRIES		SHADOW_FS_MAX_FILES
+#define RMXNVRAM_MAX_PATH_LEN		255U
 
 #define P1B_S2_BUS_PROT_TIMEOUT_US	100000U
 #define P1B_S2_PLL_POLL_LOOPS		100U
@@ -435,6 +452,10 @@ static bool persist_wwan_at;
 module_param(persist_wwan_at, bool, 0444);
 MODULE_PARM_DESC(persist_wwan_at, "Stage 8: Phase 2B persistent /dev/wwan0at0 (Q5 ch 12/10) with background CCIF0 loop (SIM-less, zero eMMC)");
 
+static bool nvram_seed;
+module_param(nvram_seed, bool, 0444);
+MODULE_PARM_DESC(nvram_seed, "Pre-seed ephemeral RAM shadow CCCI_FS from firmware rmx3171-md1-nvram.bin before MD1 boot (fail-closed, zero eMMC writes)");
+
 static unsigned int p1b_s2_timeout_ms = P1B_S2_HS1_DEFAULT_MS;
 module_param(p1b_s2_timeout_ms, uint, 0444);
 MODULE_PARM_DESC(p1b_s2_timeout_ms, "Stage 5/6/8 HS1 polling timeout in ms (500..30000, default 10000)");
@@ -479,6 +500,15 @@ struct shadow_fs_fd {
 	u32 flags;
 };
 
+struct shadow_fs_find {
+	bool used;
+	char dir[SHADOW_FS_MAX_PATH];
+	char pattern[SHADOW_FS_MAX_PATH];
+	u32 req_attr;
+	u32 mask_attr;
+	u32 next_idx;
+};
+
 struct shadow_fs_reasm {
 	bool active;
 	u32 fs_op_id;
@@ -491,7 +521,10 @@ struct shadow_fs_state {
 	bool dir_used[SHADOW_FS_MAX_DIRS];
 	struct shadow_fs_file files[SHADOW_FS_MAX_FILES];
 	struct shadow_fs_fd fds[SHADOW_FS_MAX_FDS];
+	struct shadow_fs_find finds[SHADOW_FS_MAX_FINDS];
 	struct shadow_fs_reasm reasm[CCCI_FS_MAX_PORTS];
+	u8 find_dos_buf[SHADOW_FS_DOS_ENTRY_LEN];
+	u8 find_name_buf[SHADOW_FS_MAX_PATH * 2U];
 	u8 *tx_stream;
 	u8 *tx_chunk;
 	u32 total_bytes;
@@ -2587,10 +2620,16 @@ static void md1_handle_rpc_pkt(struct rmx3171_md1_session *s, const u8 *pkt,
 
 /* --- Ephemeral In-RAM Shadow CCCI_FS Stub (CCIF0 Q4, RX=14 -> TX=15, ZERO eMMC) --- */
 
+static const char *const shadow_fs_root_dirs[SHADOW_FS_ROOT_DIR_COUNT] = {
+	"Z:\\",
+	"X:\\",
+	"Y:\\",
+};
+
 static struct shadow_fs_state *shadow_fs_alloc(void)
 {
 	struct shadow_fs_state *fs;
-	u32 p;
+	u32 p, d;
 
 	fs = kvzalloc(sizeof(*fs), GFP_KERNEL);
 	if (!fs)
@@ -2608,9 +2647,12 @@ static struct shadow_fs_state *shadow_fs_alloc(void)
 			goto err;
 	}
 
-	/* Seed virtual Z:\ root directory in RAM only */
-	strscpy(fs->dirs[0], "Z:\\", SHADOW_FS_MAX_PATH);
-	fs->dir_used[0] = true;
+	/* Seed virtual Z:\, X:\, and Y:\ root directories in RAM only */
+	for (d = 0; d < SHADOW_FS_ROOT_DIR_COUNT; d++) {
+		strscpy(fs->dirs[d], shadow_fs_root_dirs[d],
+			SHADOW_FS_MAX_PATH);
+		fs->dir_used[d] = true;
+	}
 	return fs;
 
 err:
@@ -2638,6 +2680,35 @@ static void shadow_fs_free(struct shadow_fs_state *fs)
 	kvfree(fs);
 }
 
+static void shadow_fs_normalize_path(char *path, size_t cap)
+{
+	size_t r = 0, w = 0;
+
+	if (!path || !cap)
+		return;
+
+	for (r = 0; path[r] && w + 1 < cap; r++) {
+		char c = path[r];
+
+		if (c == '/')
+			c = '\\';
+		if (c == '\\' && w > 0 && path[w - 1] == '\\')
+			continue;
+		path[w++] = c;
+	}
+
+	if (w >= 2 && isalpha((unsigned char)path[0]) && path[1] == ':') {
+		path[0] = (char)toupper((unsigned char)path[0]);
+		if (w == 2 && w + 1 < cap)
+			path[w++] = '\\';
+	}
+
+	/* Strip trailing backslash unless drive root like "Z:\" */
+	while (w > 3 && path[w - 1] == '\\')
+		w--;
+	path[w] = '\0';
+}
+
 static void utf16le_to_ascii_path(const u8 *src, u32 src_bytes, char *dst,
 				  size_t dst_sz)
 {
@@ -2656,23 +2727,52 @@ static void utf16le_to_ascii_path(const u8 *src, u32 src_bytes, char *dst,
 
 		if (ch == 0)
 			break;
-		if (ch == '/')
-			ch = '\\';
 		if (ch >= 0x20 && ch <= 0x7e)
 			dst[out++] = (char)ch;
 		else
 			dst[out++] = '?';
 	}
-	/* Strip trailing backslash unless drive root like "Z:\" */
-	while (out > 3 && dst[out - 1] == '\\')
-		out--;
 	dst[out] = '\0';
+	shadow_fs_normalize_path(dst, dst_sz);
+}
+
+static u32 ascii_to_utf16le(const char *src, u8 *dst, u32 max_bytes)
+{
+	u32 pos = 0;
+	size_t i;
+
+	if (!dst || max_bytes < 2U)
+		return 0;
+
+	max_bytes &= ~1U;
+	for (i = 0; src[i] && pos + 2U < max_bytes; i++) {
+		dst[pos++] = (u8)src[i];
+		dst[pos++] = 0;
+	}
+	dst[pos++] = 0;
+	dst[pos++] = 0;
+	return pos;
+}
+
+static bool shadow_fs_is_valid_drive(char c)
+{
+	c = (char)toupper((unsigned char)c);
+	return c == 'Z' || c == 'X' || c == 'Y';
+}
+
+static bool shadow_fs_is_root_dir(const char *path)
+{
+	return path && strlen(path) == 3 && shadow_fs_is_valid_drive(path[0]) &&
+	       path[1] == ':' && path[2] == '\\';
 }
 
 static int shadow_fs_find_dir(const struct shadow_fs_state *fs,
 			      const char *path)
 {
 	u32 i;
+
+	if (!path || !path[0])
+		return -1;
 
 	for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
 		if (fs->dir_used[i] && !strcasecmp(fs->dirs[i], path))
@@ -2681,10 +2781,55 @@ static int shadow_fs_find_dir(const struct shadow_fs_state *fs,
 	return -1;
 }
 
+static int shadow_fs_add_dir(struct shadow_fs_state *fs, const char *path)
+{
+	u32 i;
+
+	if (!path || !path[0])
+		return -EINVAL;
+	if (shadow_fs_find_dir(fs, path) >= 0)
+		return 0;
+
+	for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
+		if (!fs->dir_used[i]) {
+			strscpy(fs->dirs[i], path, SHADOW_FS_MAX_PATH);
+			fs->dir_used[i] = true;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+static int shadow_fs_ensure_parent_dirs(struct shadow_fs_state *fs,
+					const char *path)
+{
+	char tmp[SHADOW_FS_MAX_PATH];
+	char *p;
+	int ret;
+
+	if (!path || strlen(path) <= 3 || path[1] != ':' || path[2] != '\\')
+		return 0;
+
+	strscpy(tmp, path, sizeof(tmp));
+	for (p = tmp + 3; *p; p++) {
+		if (*p == '\\') {
+			*p = '\0';
+			ret = shadow_fs_add_dir(fs, tmp);
+			if (ret)
+				return ret;
+			*p = '\\';
+		}
+	}
+	return 0;
+}
+
 static int shadow_fs_find_file(const struct shadow_fs_state *fs,
 			       const char *path)
 {
 	u32 i;
+
+	if (!path || !path[0])
+		return -1;
 
 	for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
 		if (fs->files[i].used && !strcasecmp(fs->files[i].path, path))
@@ -2696,6 +2841,9 @@ static int shadow_fs_find_file(const struct shadow_fs_state *fs,
 static int shadow_fs_create_file(struct shadow_fs_state *fs, const char *path)
 {
 	u32 i;
+
+	if (!path || !path[0] || shadow_fs_is_root_dir(path))
+		return -1;
 
 	for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
 		if (!fs->files[i].used) {
@@ -2732,6 +2880,450 @@ static void shadow_fs_delete_file_idx(struct shadow_fs_state *fs, int idx)
 		if (fs->fds[i].used && fs->fds[i].file_idx == idx)
 			fs->fds[i].used = false;
 	}
+}
+
+static bool shadow_fs_path_is_under(const char *dir, const char *candidate,
+				    bool recursive)
+{
+	size_t dlen;
+	const char *rest;
+
+	if (!dir || !candidate)
+		return false;
+
+	dlen = strlen(dir);
+	if (!dlen)
+		return false;
+
+	if (dir[dlen - 1] == '\\') {
+		if (strncasecmp(candidate, dir, dlen) != 0 || !candidate[dlen])
+			return false;
+		rest = candidate + dlen;
+	} else {
+		if (strncasecmp(candidate, dir, dlen) != 0 ||
+		    candidate[dlen] != '\\' || !candidate[dlen + 1])
+			return false;
+		rest = candidate + dlen + 1;
+	}
+
+	return recursive || !strchr(rest, '\\');
+}
+
+static bool shadow_fs_split_parent_name(const char *path, char *dir,
+					size_t dir_sz, const char **name_out)
+{
+	const char *slash;
+	size_t plen;
+
+	if (!path || !dir || !dir_sz || !name_out)
+		return false;
+
+	slash = strrchr(path, '\\');
+	if (!slash || !slash[1])
+		return false;
+
+	if (slash == path + 2 && path[1] == ':')
+		plen = 3;
+	else
+		plen = (size_t)(slash - path);
+
+	if (!plen || plen >= dir_sz)
+		return false;
+
+	memcpy(dir, path, plen);
+	dir[plen] = '\0';
+	*name_out = slash + 1;
+	return true;
+}
+
+static bool shadow_fs_glob_match_raw(const char *pat, const char *str)
+{
+	const char *star_p = NULL, *star_s = NULL;
+
+	while (*str) {
+		if (*pat == '*') {
+			star_p = pat++;
+			star_s = str;
+		} else if (*pat == '?' ||
+			   tolower((unsigned char)*pat) ==
+			   tolower((unsigned char)*str)) {
+			pat++;
+			str++;
+		} else if (star_p) {
+			pat = star_p + 1;
+			str = ++star_s;
+		} else {
+			return false;
+		}
+	}
+	while (*pat == '*')
+		pat++;
+	return *pat == '\0';
+}
+
+static bool shadow_fs_wildcard_match(const char *pat, const char *str)
+{
+	size_t plen;
+
+	if (!strcmp(pat, "*.*"))
+		return true;
+	if (shadow_fs_glob_match_raw(pat, str))
+		return true;
+
+	/* DOS FAT semantics: trailing ".*" also matches names with no dot */
+	plen = strlen(pat);
+	if (plen >= 2 && pat[plen - 2] == '.' && pat[plen - 1] == '*' &&
+	    !strchr(str, '.')) {
+		char tmp[SHADOW_FS_MAX_PATH];
+		size_t copy = min_t(size_t, plen - 2, sizeof(tmp) - 1);
+
+		memcpy(tmp, pat, copy);
+		tmp[copy] = '\0';
+		return shadow_fs_glob_match_raw(tmp, str);
+	}
+	return false;
+}
+
+static void shadow_fs_fill_dos_entry(u8 *dos, const char *name, u8 attr,
+				     u32 size)
+{
+	const char *dot = strrchr(name, '.');
+	size_t stem_len = dot ? (size_t)(dot - name) : strlen(name);
+	size_t i;
+
+	memset(dos, 0, SHADOW_FS_DOS_ENTRY_LEN);
+	memset(dos, ' ', 11);
+
+	for (i = 0; i < stem_len && i < 8; i++)
+		dos[i] = (u8)toupper((unsigned char)name[i]);
+	if (dot) {
+		const char *ext = dot + 1;
+
+		for (i = 0; ext[i] && i < 3; i++)
+			dos[8 + i] = (u8)toupper((unsigned char)ext[i]);
+	}
+
+	dos[0x0b] = attr;
+	/* Valid nominal DOS timestamp (2020-01-01 00:00:00) */
+	put_unaligned_le32(0x50210000U, dos + 0x10);
+	put_unaligned_le32(0x50210000U, dos + 0x18);
+	put_unaligned_le32(size, dos + 0x20);
+}
+
+static bool shadow_fs_find_advance(struct shadow_fs_state *fs,
+				   struct shadow_fs_find *find,
+				   u32 max_name_bytes, u32 *name_bytes_out)
+{
+	const u32 total_slots = SHADOW_FS_MAX_DIRS + SHADOW_FS_MAX_FILES;
+	char parent[SHADOW_FS_MAX_PATH];
+	const char *base;
+
+	if (max_name_bytes == 0 || max_name_bytes > sizeof(fs->find_name_buf))
+		max_name_bytes = sizeof(fs->find_name_buf);
+
+	while (find->next_idx < total_slots) {
+		u32 idx = find->next_idx++;
+		const char *entry_path = NULL;
+		u8 e_attr = 0;
+		u32 e_size = 0;
+
+		if (idx < SHADOW_FS_MAX_DIRS) {
+			if (!fs->dir_used[idx])
+				continue;
+			entry_path = fs->dirs[idx];
+			e_attr = (u8)MD_FS_ATTR_DIR;
+		} else {
+			u32 fidx = idx - SHADOW_FS_MAX_DIRS;
+
+			if (!fs->files[fidx].used)
+				continue;
+			entry_path = fs->files[fidx].path;
+			e_attr = (u8)MD_FS_ATTR_ARCHIVE;
+			e_size = fs->files[fidx].size;
+		}
+
+		if (((u32)e_attr & find->req_attr) != find->req_attr)
+			continue;
+		if ((u32)e_attr & find->mask_attr)
+			continue;
+
+		if (!shadow_fs_split_parent_name(entry_path, parent,
+						 sizeof(parent), &base))
+			continue;
+		if (strcasecmp(parent, find->dir) != 0)
+			continue;
+		if (!shadow_fs_wildcard_match(find->pattern, base))
+			continue;
+
+		shadow_fs_fill_dos_entry(fs->find_dos_buf, base, e_attr,
+					 e_size);
+		*name_bytes_out = ascii_to_utf16le(base, fs->find_name_buf,
+						   max_name_bytes);
+		return true;
+	}
+	return false;
+}
+
+static s32 shadow_fs_open_path(struct shadow_fs_state *fs, const char *path,
+			       u32 flags)
+{
+	s32 fh = MD_FS_FILE_NOT_FOUND;
+	int fidx = -1, fd_slot = -1;
+	bool open_dir = false;
+	u32 i;
+
+	if (!path || !path[0])
+		return MD_FS_FILE_NOT_FOUND;
+
+	if (flags & MD_FS_OPEN_DIR) {
+		if (shadow_fs_find_dir(fs, path) >= 0)
+			open_dir = true;
+	} else {
+		fidx = shadow_fs_find_file(fs, path);
+		if (fidx < 0 &&
+		    (flags & (MD_FS_OPEN_CREATE | MD_FS_OPEN_CREATE_ALWAYS))) {
+			if (shadow_fs_ensure_parent_dirs(fs, path))
+				return MD_FS_DISK_FULL;
+			fidx = shadow_fs_create_file(fs, path);
+			if (fidx < 0)
+				fh = MD_FS_TOO_MANY_FILES;
+		}
+	}
+
+	if (!open_dir && fidx < 0)
+		return fh;
+
+	for (i = 0; i < SHADOW_FS_MAX_FDS; i++) {
+		if (!fs->fds[i].used) {
+			fd_slot = (int)i;
+			break;
+		}
+	}
+	if (fd_slot < 0)
+		return MD_FS_TOO_MANY_FILES;
+
+	if (fidx >= 0 && !(flags & MD_FS_OPEN_READ_ONLY) &&
+	    (flags & MD_FS_OPEN_CREATE_ALWAYS)) {
+		if (fs->files[fidx].data && fs->files[fidx].cap)
+			memset(fs->files[fidx].data, 0, fs->files[fidx].cap);
+		fs->files[fidx].size = 0;
+	}
+
+	fs->fds[fd_slot].used = true;
+	fs->fds[fd_slot].file_idx = open_dir ? -1 : fidx;
+	fs->fds[fd_slot].pos = 0;
+	fs->fds[fd_slot].flags = flags;
+	return (s32)(fd_slot + 1);
+}
+
+static bool shadow_fs_is_valid_seed_path(const char *path)
+{
+	const char *p, *seg;
+
+	if (!path || strlen(path) <= 3 || !shadow_fs_is_valid_drive(path[0]) ||
+	    path[1] != ':' || path[2] != '\\')
+		return false;
+
+	seg = path + 3;
+	for (p = seg; ; p++) {
+		if (*p == '\\' || *p == '\0') {
+			size_t slen = (size_t)(p - seg);
+
+			if (!slen)
+				return false;
+			if ((slen == 1 && seg[0] == '.') ||
+			    (slen == 2 && seg[0] == '.' && seg[1] == '.'))
+				return false;
+			if (*p == '\0')
+				break;
+			seg = p + 1;
+		}
+	}
+	return true;
+}
+
+static int shadow_fs_load_nvram_seed(struct device *dev, const char *tag,
+				     struct shadow_fs_state *fs)
+{
+	const struct firmware *fw = NULL;
+	u32 version, entry_count, i;
+	u32 cnt_z = 0, cnt_x = 0, cnt_y = 0, dir_cnt = 0;
+	size_t off = RMXNVRAM_HDR_LEN, payload_bytes = 0;
+	int ret;
+
+	ret = request_firmware(&fw, RMXNVRAM_FW_NAME, dev);
+	if (ret) {
+		dev_err(dev, "%s: nvram_seed=1 request_firmware('%s') failed: %d (fail-closed abort)\n",
+			tag, RMXNVRAM_FW_NAME, ret);
+		return ret;
+	}
+
+	if (!fw || !fw->data || fw->size < RMXNVRAM_HDR_LEN) {
+		dev_err(dev, "%s: nvram_seed firmware truncated (size=%zu < %u)\n",
+			tag, fw ? fw->size : 0, RMXNVRAM_HDR_LEN);
+		ret = -EINVAL;
+		goto out_release;
+	}
+
+	if (memcmp(fw->data, RMXNVRAM_MAGIC, RMXNVRAM_MAGIC_LEN) != 0) {
+		dev_err(dev, "%s: nvram_seed bad magic (expect RMXNVRAM)\n",
+			tag);
+		ret = -EINVAL;
+		goto out_release;
+	}
+
+	version = get_unaligned_le32(fw->data + 8);
+	entry_count = get_unaligned_le32(fw->data + 12);
+	if (version != RMXNVRAM_VERSION || entry_count > RMXNVRAM_MAX_ENTRIES) {
+		dev_err(dev, "%s: nvram_seed unsupported version=%u or entry_count=%u (max=%u)\n",
+			tag, version, entry_count, RMXNVRAM_MAX_ENTRIES);
+		ret = -EINVAL;
+		goto out_release;
+	}
+
+	for (i = 0; i < entry_count; i++) {
+		char path[SHADOW_FS_MAX_PATH];
+		u16 path_len;
+		u32 data_len, j;
+		const u8 *data_ptr;
+		int fidx;
+
+		if (fw->size - off < RMXNVRAM_ENTRY_HDR_LEN) {
+			dev_err(dev, "%s: nvram_seed truncated entry[%u] header at off=%zu\n",
+				tag, i, off);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		/* Entry header: +0 u16 path_len, +2 u16 flags, +4 u32 data_len */
+		path_len = get_unaligned_le16(fw->data + off);
+		data_len = get_unaligned_le32(fw->data + off + 4);
+		off += RMXNVRAM_ENTRY_HDR_LEN;
+
+		if (path_len == 0 || path_len > RMXNVRAM_MAX_PATH_LEN) {
+			dev_err(dev, "%s: nvram_seed entry[%u] bad path_len=%u\n",
+				tag, i, path_len);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		if (data_len > SHADOW_FS_MAX_FILE_SIZE) {
+			dev_err(dev, "%s: nvram_seed entry[%u] data_len=%u exceeds max=%u\n",
+				tag, i, data_len, SHADOW_FS_MAX_FILE_SIZE);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		if (fw->size - off < path_len ||
+		    fw->size - off - path_len < data_len) {
+			dev_err(dev, "%s: nvram_seed entry[%u] exceeds firmware size (off=%zu path=%u data=%u total=%zu)\n",
+				tag, i, off, path_len, data_len, fw->size);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		for (j = 0; j < path_len; j++) {
+			u8 ch = fw->data[off + j];
+
+			if (ch < 0x20 || ch > 0x7e) {
+				dev_err(dev, "%s: nvram_seed entry[%u] non-ASCII path byte 0x%02x\n",
+					tag, i, ch);
+				ret = -EINVAL;
+				goto out_release;
+			}
+			path[j] = (char)ch;
+		}
+		path[path_len] = '\0';
+		shadow_fs_normalize_path(path, sizeof(path));
+
+		if (!shadow_fs_is_valid_seed_path(path)) {
+			dev_err(dev, "%s: nvram_seed entry[%u] invalid path syntax/drive\n",
+				tag, i);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		off += path_len;
+		data_ptr = fw->data + off;
+		off += data_len;
+
+		if (shadow_fs_find_dir(fs, path) >= 0 ||
+		    shadow_fs_find_file(fs, path) >= 0) {
+			dev_err(dev, "%s: nvram_seed entry[%u] duplicate or dir-colliding path\n",
+				tag, i);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		ret = shadow_fs_ensure_parent_dirs(fs, path);
+		if (ret) {
+			dev_err(dev, "%s: nvram_seed entry[%u] exceeded max dirs (%u)\n",
+				tag, i, SHADOW_FS_MAX_DIRS);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		fidx = shadow_fs_create_file(fs, path);
+		if (fidx < 0) {
+			dev_err(dev, "%s: nvram_seed entry[%u] exceeded max files (%u)\n",
+				tag, i, SHADOW_FS_MAX_FILES);
+			ret = -EINVAL;
+			goto out_release;
+		}
+
+		if (data_len > 0) {
+			u32 alloc_cap = ALIGN(data_len, 256U);
+			u8 *buf;
+
+			if (alloc_cap > SHADOW_FS_MAX_TOTAL_BYTES - fs->total_bytes) {
+				dev_err(dev, "%s: nvram_seed entry[%u] exceeded RAM cap (%u B)\n",
+					tag, i, SHADOW_FS_MAX_TOTAL_BYTES);
+				ret = -EINVAL;
+				goto out_release;
+			}
+			buf = kvzalloc(alloc_cap, GFP_KERNEL);
+			if (!buf) {
+				ret = -ENOMEM;
+				goto out_release;
+			}
+			memcpy(buf, data_ptr, data_len);
+			fs->files[fidx].data = buf;
+			fs->files[fidx].size = data_len;
+			fs->files[fidx].cap = alloc_cap;
+			fs->total_bytes += alloc_cap;
+		}
+
+		if (path[0] == 'Z')
+			cnt_z++;
+		else if (path[0] == 'X')
+			cnt_x++;
+		else if (path[0] == 'Y')
+			cnt_y++;
+		payload_bytes += data_len;
+	}
+
+	if (off != fw->size) {
+		dev_err(dev, "%s: nvram_seed trailing bytes (%zu != %zu); fail-closed abort\n",
+			tag, off, fw->size);
+		ret = -EINVAL;
+		goto out_release;
+	}
+
+	for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
+		if (fs->dir_used[i])
+			dir_cnt++;
+	}
+
+	/* Release firmware immediately; shadow_fs_state now owns volatile RAM copies */
+	release_firmware(fw);
+	dev_info(dev, "%s: nvram_seed loaded %u files into volatile RAM (Z=%u X=%u Y=%u dirs=%u payload=%zu B ram=%u B, zero eMMC writes)\n",
+		 tag, entry_count, cnt_z, cnt_x, cnt_y, dir_cnt,
+		 payload_bytes, fs->total_bytes);
+	return 0;
+
+out_release:
+	release_firmware(fw);
+	return ret;
 }
 
 static int shadow_fs_send_reply(struct rmx3171_md1_session *s, u32 port_idx,
@@ -2798,6 +3390,91 @@ static int shadow_fs_send_reply(struct rmx3171_md1_session *s, u32 port_idx,
 	return 0;
 }
 
+static s32 shadow_fs_rename_dir(struct shadow_fs_state *fs, int didx,
+				const char *old_dir, const char *new_dir)
+{
+	size_t old_len = strlen(old_dir);
+	size_t new_len = strlen(new_dir);
+	char updated[SHADOW_FS_MAX_PATH];
+	u32 i;
+
+	if (didx < (int)SHADOW_FS_ROOT_DIR_COUNT || !new_len ||
+	    shadow_fs_is_root_dir(new_dir) ||
+	    shadow_fs_find_dir(fs, new_dir) >= 0 ||
+	    shadow_fs_find_file(fs, new_dir) >= 0)
+		return MD_FS_FILE_EXISTS;
+
+	if (shadow_fs_ensure_parent_dirs(fs, new_dir))
+		return MD_FS_DISK_FULL;
+
+	/* Verify no descendant path would overflow SHADOW_FS_MAX_PATH */
+	for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
+		if (!fs->dir_used[i] || (int)i == didx)
+			continue;
+		if (shadow_fs_path_is_under(old_dir, fs->dirs[i], true) &&
+		    new_len + strlen(fs->dirs[i] + old_len) >= SHADOW_FS_MAX_PATH)
+			return MD_FS_PARAM_ERROR;
+	}
+	for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+		if (!fs->files[i].used)
+			continue;
+		if (shadow_fs_path_is_under(old_dir, fs->files[i].path, true) &&
+		    new_len + strlen(fs->files[i].path + old_len) >= SHADOW_FS_MAX_PATH)
+			return MD_FS_PARAM_ERROR;
+	}
+
+	strscpy(fs->dirs[didx], new_dir, SHADOW_FS_MAX_PATH);
+
+	for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
+		if (!fs->dir_used[i] || (int)i == didx)
+			continue;
+		if (shadow_fs_path_is_under(old_dir, fs->dirs[i], true)) {
+			scnprintf(updated, sizeof(updated), "%s%s", new_dir,
+				  fs->dirs[i] + old_len);
+			strscpy(fs->dirs[i], updated, SHADOW_FS_MAX_PATH);
+		}
+	}
+	for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+		if (!fs->files[i].used)
+			continue;
+		if (shadow_fs_path_is_under(old_dir, fs->files[i].path, true)) {
+			scnprintf(updated, sizeof(updated), "%s%s", new_dir,
+				  fs->files[i].path + old_len);
+			strscpy(fs->files[i].path, updated, SHADOW_FS_MAX_PATH);
+		}
+	}
+	return MD_FS_NO_ERROR;
+}
+
+static void shadow_fs_xdelete_dir(struct shadow_fs_state *fs, const char *dir,
+				  u32 flags)
+{
+	bool del_files = (flags == 0) || !!(flags & MD_FS_FILE_TYPE);
+	bool del_dirs = (flags == 0) || !!(flags & MD_FS_DIR_TYPE);
+	bool recursive = (flags == 0) || !!(flags & MD_FS_RECURSIVE_TYPE);
+	u32 i;
+
+	if (del_files) {
+		for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+			if (fs->files[i].used &&
+			    shadow_fs_path_is_under(dir, fs->files[i].path,
+						    recursive))
+				shadow_fs_delete_file_idx(fs, (int)i);
+		}
+	}
+
+	if (del_dirs) {
+		for (i = SHADOW_FS_ROOT_DIR_COUNT; i < SHADOW_FS_MAX_DIRS; i++) {
+			if (!fs->dir_used[i])
+				continue;
+			if (!strcasecmp(fs->dirs[i], dir) ||
+			    shadow_fs_path_is_under(dir, fs->dirs[i],
+						    recursive))
+				fs->dir_used[i] = false;
+		}
+	}
+}
+
 static void shadow_fs_dispatch(struct rmx3171_md1_session *s, u32 port_idx,
 			       u32 op_id, const u8 *stream, u32 stream_len)
 {
@@ -2809,7 +3486,6 @@ static void shadow_fs_dispatch(struct rmx3171_md1_session *s, u32 port_idx,
 	char path2[SHADOW_FS_MAX_PATH] = {};
 	__le32 w0 = 0, w1 = 0, w2 = 0;
 	int ret = 0;
-
 	bool verbose;
 
 	fs->req_cnt++;
@@ -2841,41 +3517,12 @@ static void shadow_fs_dispatch(struct rmx3171_md1_session *s, u32 port_idx,
 	case 0x1001: { /* MD_FS_Open: in=[path, flags], out=[fh_or_err] */
 		u32 flags = (argc >= 2 && in[1].data && in[1].len >= 4) ?
 			    get_unaligned_le32(in[1].data) : 0;
-		s32 fh = MD_FS_FILE_NOT_FOUND;
-		int fidx = -1;
-		bool open_dir = false;
+		s32 fh;
 
 		if (argc >= 1)
 			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
 					      sizeof(path1));
-		if ((flags & MD_FS_OPEN_DIR) &&
-		    shadow_fs_find_dir(fs, path1) >= 0) {
-			open_dir = true;
-		} else {
-			fidx = shadow_fs_find_file(fs, path1);
-			if (fidx < 0 &&
-			    !(flags & MD_FS_OPEN_DIR) &&
-			    (flags & (MD_FS_OPEN_CREATE | MD_FS_OPEN_CREATE_ALWAYS))) {
-				fidx = shadow_fs_create_file(fs, path1);
-				if (fidx < 0)
-					fh = MD_FS_TOO_MANY_FILES;
-			}
-		}
-		if (open_dir || fidx >= 0) {
-			if (fidx >= 0 && (flags & MD_FS_OPEN_CREATE_ALWAYS))
-				fs->files[fidx].size = 0;
-			fh = MD_FS_TOO_MANY_FILES;
-			for (i = 0; i < SHADOW_FS_MAX_FDS; i++) {
-				if (!fs->fds[i].used) {
-					fs->fds[i].used = true;
-					fs->fds[i].file_idx = open_dir ? -1 : fidx;
-					fs->fds[i].pos = 0;
-					fs->fds[i].flags = flags;
-					fh = (s32)(i + 1U); /* positive handle > 0 */
-					break;
-				}
-			}
-		}
+		fh = shadow_fs_open_path(fs, path1, flags);
 		if (verbose || (fh < 0 && fh != MD_FS_FILE_NOT_FOUND))
 			dev_info(s->dev, "%s: FS 0x1001 Open(p=%u '%s' flags=0x%x) -> %d\n",
 				 s->tag, port_idx, path1, flags, fh);
@@ -2975,8 +3622,8 @@ static void shadow_fs_dispatch(struct rmx3171_md1_session *s, u32 port_idx,
 					u32 delta = new_cap - f->cap;
 					u8 *nbuf;
 
-					if (fs->total_bytes + delta >
-					    SHADOW_FS_MAX_TOTAL_BYTES) {
+					if (delta > SHADOW_FS_MAX_TOTAL_BYTES -
+					    fs->total_bytes) {
 						err = MD_FS_DISK_FULL;
 						goto write_reply;
 					}
@@ -2992,6 +3639,9 @@ static void shadow_fs_dispatch(struct rmx3171_md1_session *s, u32 port_idx,
 					f->cap = new_cap;
 					fs->total_bytes += delta;
 				}
+				if (fd->pos > f->size && f->data)
+					memset(f->data + f->size, 0,
+					       fd->pos - f->size);
 				if (wlen && in[1].data)
 					memcpy(f->data + fd->pos, in[1].data,
 					       wlen);
@@ -3024,23 +3674,28 @@ write_reply:
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
 		break;
 	}
+	case 0x1006: { /* MD_FS_CloseAll */
+		for (i = 0; i < SHADOW_FS_MAX_FDS; i++)
+			fs->fds[i].used = false;
+		for (i = 0; i < SHADOW_FS_MAX_FINDS; i++)
+			fs->finds[i].used = false;
+		w0 = cpu_to_le32(MD_FS_NO_ERROR);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
 	case 0x1007: { /* MD_FS_CreateDir */
-		s32 rc = MD_FS_NO_ERROR;
+		s32 rc = MD_FS_PARAM_ERROR;
 
 		if (argc >= 1)
 			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
 					      sizeof(path1));
-		if (shadow_fs_find_dir(fs, path1) < 0) {
-			rc = MD_FS_DISK_FULL;
-			for (i = 0; i < SHADOW_FS_MAX_DIRS; i++) {
-				if (!fs->dir_used[i]) {
-					strscpy(fs->dirs[i], path1,
-						SHADOW_FS_MAX_PATH);
-					fs->dir_used[i] = true;
-					rc = MD_FS_NO_ERROR;
-					break;
-				}
-			}
+		if (path1[0]) {
+			if (shadow_fs_ensure_parent_dirs(fs, path1) ||
+			    shadow_fs_add_dir(fs, path1))
+				rc = MD_FS_DISK_FULL;
+			else
+				rc = MD_FS_NO_ERROR;
 		}
 		if (verbose || rc != MD_FS_NO_ERROR)
 			dev_info(s->dev, "%s: FS 0x1007 CreateDir('%s') -> %d\n",
@@ -3050,14 +3705,14 @@ write_reply:
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
 		break;
 	}
-	case 0x1008: { /* MD_FS_RemoveDir */
+	case 0x1008: { /* MD_FS_RemoveDir (preserve Z:\, X:\, Y:\ roots) */
 		int didx;
 
 		if (argc >= 1)
 			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
 					      sizeof(path1));
 		didx = shadow_fs_find_dir(fs, path1);
-		if (didx > 0)
+		if (didx >= (int)SHADOW_FS_ROOT_DIR_COUNT)
 			fs->dir_used[didx] = false;
 		if (verbose)
 			dev_info(s->dev, "%s: FS 0x1008 RemoveDir('%s') -> 0\n",
@@ -3085,10 +3740,36 @@ write_reply:
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
 		break;
 	}
+	case 0x100a: { /* MD_FS_GetFolderSize: in=[path, flags], out=[size_or_err] */
+		s32 rc = MD_FS_PATH_NOT_FOUND;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (shadow_fs_find_dir(fs, path1) >= 0) {
+			u64 total = 0;
+
+			for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+				if (fs->files[i].used &&
+				    shadow_fs_path_is_under(path1,
+							    fs->files[i].path,
+							    true))
+					total += fs->files[i].size;
+			}
+			rc = (s32)min_t(u64, total, (u64)S32_MAX);
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x100a GetFolderSize('%s') -> %d\n",
+				 s->tag, path1, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
 	case 0x100b: /* MD_FS_Rename */
 	case 0x100c: { /* MD_FS_Move */
 		s32 rc = MD_FS_FILE_NOT_FOUND;
-		int fidx;
+		int fidx, didx;
 
 		if (argc >= 2) {
 			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
@@ -3097,13 +3778,35 @@ write_reply:
 					      sizeof(path2));
 		}
 		fidx = shadow_fs_find_file(fs, path1);
-		if (fidx >= 0) {
-			int dst_idx = shadow_fs_find_file(fs, path2);
+		if (fidx >= 0 && path2[0]) {
+			if (op_id == 0x100c && shadow_fs_find_dir(fs, path2) >= 0) {
+				const char *base = strrchr(path1, '\\');
+				char joined[SHADOW_FS_MAX_PATH];
 
-			if (dst_idx >= 0 && dst_idx != fidx)
-				shadow_fs_delete_file_idx(fs, dst_idx);
-			strscpy(fs->files[fidx].path, path2, SHADOW_FS_MAX_PATH);
-			rc = MD_FS_NO_ERROR;
+				base = base ? base + 1 : path1;
+				if (shadow_fs_is_root_dir(path2))
+					scnprintf(joined, sizeof(joined),
+						  "%s%s", path2, base);
+				else
+					scnprintf(joined, sizeof(joined),
+						  "%s\\%s", path2, base);
+				strscpy(path2, joined, sizeof(path2));
+			}
+			if (shadow_fs_ensure_parent_dirs(fs, path2)) {
+				rc = MD_FS_DISK_FULL;
+			} else {
+				int dst_idx = shadow_fs_find_file(fs, path2);
+
+				if (dst_idx >= 0 && dst_idx != fidx)
+					shadow_fs_delete_file_idx(fs, dst_idx);
+				strscpy(fs->files[fidx].path, path2,
+					SHADOW_FS_MAX_PATH);
+				rc = MD_FS_NO_ERROR;
+			}
+		} else if (path2[0]) {
+			didx = shadow_fs_find_dir(fs, path1);
+			if (didx >= 0)
+				rc = shadow_fs_rename_dir(fs, didx, path1, path2);
 		}
 		if (verbose)
 			dev_info(s->dev, "%s: FS 0x%04x '%s' -> '%s' rc=%d\n",
@@ -3113,27 +3816,78 @@ write_reply:
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
 		break;
 	}
-	case 0x100e: { /* MD_FS_GetDiskInfo: out=[err(4B), FS_DiskInfo(84B)] */
-		u8 dinfo[84] = {};
+	case 0x100d: { /* MD_FS_Count: in=[path, flags], out=[count_or_err] */
+		u32 flags = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			    get_unaligned_le32(in[1].data) : 0;
+		s32 rc = MD_FS_PATH_NOT_FOUND;
 
 		if (argc >= 1)
 			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
 					      sizeof(path1));
+		if (shadow_fs_find_dir(fs, path1) >= 0) {
+			bool cnt_files = (flags == 0) || !!(flags & MD_FS_FILE_TYPE);
+			bool cnt_dirs = (flags == 0) || !!(flags & MD_FS_DIR_TYPE);
+			bool recursive = !!(flags & MD_FS_RECURSIVE_TYPE);
+			s32 cnt = 0;
+
+			if (cnt_files) {
+				for (i = 0; i < SHADOW_FS_MAX_FILES; i++) {
+					if (fs->files[i].used &&
+					    shadow_fs_path_is_under(path1,
+								    fs->files[i].path,
+								    recursive))
+						cnt++;
+				}
+			}
+			if (cnt_dirs) {
+				for (i = SHADOW_FS_ROOT_DIR_COUNT;
+				     i < SHADOW_FS_MAX_DIRS; i++) {
+					if (fs->dir_used[i] &&
+					    shadow_fs_path_is_under(path1,
+								    fs->dirs[i],
+								    recursive))
+						cnt++;
+				}
+			}
+			rc = cnt;
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x100d Count('%s' flags=0x%x) -> %d\n",
+				 s->tag, path1, flags, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x100e: { /* MD_FS_GetDiskInfo: out=[err(4B), FS_DiskInfo(84B)] */
+		u8 dinfo[84] = {};
+		u32 avail = (fs->total_bytes < SHADOW_FS_MAX_TOTAL_BYTES) ?
+			    (SHADOW_FS_MAX_TOTAL_BYTES - fs->total_bytes) : 0;
+		u32 free_clusters = avail / 4096U;
+		char drv = 'Z';
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (path1[0] && shadow_fs_is_valid_drive(path1[0]))
+			drv = path1[0];
 		/*
 		 * Exact FS_DiskInfo geometry offsets verified in md1rom
 		 * (nvram_init + nvram_get_disk_file_info + MD_FS_GetDiskInfo):
+		 *   +0x18 DriveLetter,
 		 *   +0x30 BytesPerSector=512, +0x34 SectorsPerCluster=8 -> 4096 B
 		 *   +0x38 TotalClusters=4096, +0x3c BadClusters=0,
-		 *   +0x40 FreeClusters=3072 -> 12 MiB free.
+		 *   +0x40 FreeClusters=avail/4096 (<= 3072 = 12 MiB).
 		 */
+		dinfo[0x18] = (u8)drv;
 		put_unaligned_le32(512U, dinfo + 0x30);
 		put_unaligned_le32(8U, dinfo + 0x34);
 		put_unaligned_le32(4096U, dinfo + 0x38);
 		put_unaligned_le32(0U, dinfo + 0x3c);
-		put_unaligned_le32(3072U, dinfo + 0x40);
+		put_unaligned_le32(free_clusters, dinfo + 0x40);
 		if (verbose)
-			dev_info(s->dev, "%s: FS 0x100e GetDiskInfo('%s') -> 0 (free=12MiB)\n",
-				 s->tag, path1);
+			dev_info(s->dev, "%s: FS 0x100e GetDiskInfo('%s' drv=%c) -> 0 (free=%u clusters)\n",
+				 s->tag, path1, drv, free_clusters);
 		w0 = cpu_to_le32(MD_FS_NO_ERROR);
 		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
 		out[1] = (struct rpc_tlv_view){ sizeof(dinfo), dinfo };
@@ -3142,6 +3896,9 @@ write_reply:
 	}
 	case 0x100f: /* MD_FS_Delete */
 	case 0x1018: { /* MD_FS_XDelete */
+		u32 flags = (op_id == 0x1018 && argc >= 2 && in[1].data &&
+			     in[1].len >= 4) ?
+			    get_unaligned_le32(in[1].data) : 0;
 		int fidx;
 		s32 rc = MD_FS_FILE_NOT_FOUND;
 
@@ -3153,11 +3910,13 @@ write_reply:
 			shadow_fs_delete_file_idx(fs, fidx);
 			rc = MD_FS_NO_ERROR;
 		} else if (op_id == 0x1018) {
+			if (shadow_fs_find_dir(fs, path1) >= 0)
+				shadow_fs_xdelete_dir(fs, path1, flags);
 			rc = MD_FS_NO_ERROR;
 		}
 		if (verbose)
-			dev_info(s->dev, "%s: FS 0x%04x Delete('%s') -> %d\n",
-				 s->tag, op_id, path1, rc);
+			dev_info(s->dev, "%s: FS 0x%04x Delete('%s' flags=0x%x) -> %d\n",
+				 s->tag, op_id, path1, flags, rc);
 		w0 = cpu_to_le32((u32)rc);
 		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
@@ -3181,25 +3940,146 @@ write_reply:
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
 		break;
 	}
-	case 0x1012: /* MD_FS_FindFirst: out=[fh_or_err(4B), dos(<=52B), name] */
-	case 0x1013: { /* MD_FS_FindNext */
-		if (op_id == 0x1012 && argc >= 1)
+	case 0x1011: { /* MD_FS_OpenHint: in=[path, flags, hint], out=[fh_or_err, hint(8B)] */
+		u32 flags = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			    get_unaligned_le32(in[1].data) : 0;
+		u8 hint[8] = {};
+		s32 fh;
+
+		if (argc >= 1)
 			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
 					      sizeof(path1));
-		if (verbose)
-			dev_info(s->dev, "%s: FS 0x%04x Find('%s') -> NO_MORE_FILES(-18)\n",
-				 s->tag, op_id, path1);
-		w0 = cpu_to_le32((u32)MD_FS_NO_MORE_FILES);
+		fh = shadow_fs_open_path(fs, path1, flags);
+		if (verbose || (fh < 0 && fh != MD_FS_FILE_NOT_FOUND))
+			dev_info(s->dev, "%s: FS 0x1011 OpenHint(p=%u '%s' flags=0x%x) -> %d\n",
+				 s->tag, port_idx, path1, flags, fh);
+		w0 = cpu_to_le32((u32)fh);
 		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
-		out[1] = (struct rpc_tlv_view){ 0, NULL };
-		out[2] = (struct rpc_tlv_view){ 0, NULL };
+		out[1] = (struct rpc_tlv_view){ sizeof(hint), hint };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
+		break;
+	}
+	case 0x1012: { /* MD_FS_FindFirst: out=[fh_or_err(4B), dos(<=52B), name] */
+		u32 req_attr = 0, mask_attr = 0, max_len = 0, name_bytes = 0;
+		const char *pat = NULL;
+		s32 rc = MD_FS_NO_MORE_FILES;
+		int slot = -1;
+
+		if (argc >= 1)
+			utf16le_to_ascii_path(in[0].data, in[0].len, path1,
+					      sizeof(path1));
+		if (argc >= 2 && in[1].data && in[1].len >= 1)
+			req_attr = (in[1].len >= 4) ?
+				   get_unaligned_le32(in[1].data) :
+				   in[1].data[0];
+		if (argc >= 3 && in[2].data && in[2].len >= 1)
+			mask_attr = (in[2].len >= 4) ?
+				    get_unaligned_le32(in[2].data) :
+				    in[2].data[0];
+		if (argc >= 4 && in[3].data && in[3].len >= 4)
+			max_len = get_unaligned_le32(in[3].data);
+
+		if (shadow_fs_split_parent_name(path1, path2, sizeof(path2),
+						&pat) &&
+		    shadow_fs_find_dir(fs, path2) >= 0) {
+			for (i = 0; i < SHADOW_FS_MAX_FINDS; i++) {
+				if (!fs->finds[i].used) {
+					slot = (int)i;
+					break;
+				}
+			}
+			if (slot < 0) {
+				rc = MD_FS_TOO_MANY_FILES;
+			} else {
+				struct shadow_fs_find *f = &fs->finds[slot];
+
+				f->used = true;
+				strscpy(f->dir, path2, sizeof(f->dir));
+				strscpy(f->pattern, pat, sizeof(f->pattern));
+				f->req_attr = req_attr;
+				f->mask_attr = mask_attr;
+				f->next_idx = 0;
+				if (shadow_fs_find_advance(fs, f, max_len,
+							   &name_bytes)) {
+					rc = (s32)(slot + 1);
+				} else {
+					f->used = false;
+					rc = MD_FS_NO_MORE_FILES;
+				}
+			}
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x1012 FindFirst('%s' attr=0x%x mask=0x%x) -> %d\n",
+				 s->tag, path1, req_attr, mask_attr, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		if (rc > 0) {
+			out[1] = (struct rpc_tlv_view){
+				SHADOW_FS_DOS_ENTRY_LEN, fs->find_dos_buf
+			};
+			out[2] = (struct rpc_tlv_view){
+				name_bytes, fs->find_name_buf
+			};
+		} else {
+			out[1] = (struct rpc_tlv_view){ 0, NULL };
+			out[2] = (struct rpc_tlv_view){ 0, NULL };
+		}
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 3, out);
 		break;
 	}
-	case 0x1014: /* MD_FS_FindClose */
+	case 0x1013: { /* MD_FS_FindNext: in=[fh, max_len], out=[err(4B), dos(<=52B), name] */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+		u32 max_len = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			      get_unaligned_le32(in[1].data) : 0;
+		u32 name_bytes = 0;
+		s32 rc = MD_FS_INVALID_HANDLE;
+
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FINDS &&
+		    fs->finds[fh - 1].used) {
+			if (shadow_fs_find_advance(fs, &fs->finds[fh - 1],
+						   max_len, &name_bytes))
+				rc = MD_FS_NO_ERROR;
+			else
+				rc = MD_FS_NO_MORE_FILES;
+		}
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x1013 FindNext(fh=%d) -> %d\n",
+				 s->tag, fh, rc);
+		w0 = cpu_to_le32((u32)rc);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		if (rc == MD_FS_NO_ERROR) {
+			out[1] = (struct rpc_tlv_view){
+				SHADOW_FS_DOS_ENTRY_LEN, fs->find_dos_buf
+			};
+			out[2] = (struct rpc_tlv_view){
+				name_bytes, fs->find_name_buf
+			};
+		} else {
+			out[1] = (struct rpc_tlv_view){ 0, NULL };
+			out[2] = (struct rpc_tlv_view){ 0, NULL };
+		}
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 3, out);
+		break;
+	}
+	case 0x1014: { /* MD_FS_FindClose */
+		s32 fh = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			 (s32)get_unaligned_le32(in[0].data) : -1;
+
+		if (fh >= 1 && fh <= (s32)SHADOW_FS_MAX_FINDS)
+			fs->finds[fh - 1].used = false;
+		w0 = cpu_to_le32(MD_FS_NO_ERROR);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	}
+	case 0x1015: /* MD_FS_LockFAT */
 	case 0x1016: /* MD_FS_UnlockAll */
+	case 0x1019: /* MD_FS_ClearDiskFlag */
 	case 0x101c: /* MD_FS_SetDiskFlag */
 	case 0x1021: /* MD_FS_Restore */
+		if (verbose && op_id == 0x1021)
+			dev_info(s->dev, "%s: FS 0x1021 Restore -> 0\n", s->tag);
 		w0 = cpu_to_le32(MD_FS_NO_ERROR);
 		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
@@ -3208,19 +4088,55 @@ write_reply:
 		dev_info(s->dev, "%s: FS 0x1017 ShutDown\n", s->tag);
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 0, NULL);
 		break;
-	case 0x101a: /* MD_FS_GetDrive -> 'Z' (0x5a) */
+	case 0x101a: { /* MD_FS_GetDrive -> 'Z' (0x5a) */
+		u32 dtype = (argc >= 1 && in[0].data && in[0].len >= 4) ?
+			    get_unaligned_le32(in[0].data) : 0;
+		u32 serial = (argc >= 2 && in[1].data && in[1].len >= 4) ?
+			     get_unaligned_le32(in[1].data) : 0;
+		u32 alt = (argc >= 3 && in[2].data && in[2].len >= 4) ?
+			  get_unaligned_le32(in[2].data) : 0;
+
 		w0 = cpu_to_le32((u32)'Z');
 		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
 		if (verbose)
-			dev_info(s->dev, "%s: FS 0x101a GetDrive -> 'Z'\n", s->tag);
+			dev_info(s->dev, "%s: FS 0x101a GetDrive(type=0x%x serial=%u alt=0x%x) -> 'Z'\n",
+				 s->tag, dtype, serial, alt);
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
 		break;
+	}
 	case 0x101b: /* MD_FS_GetClusterSize -> 4096 */
 		w0 = cpu_to_le32(4096U);
 		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
 		if (verbose)
 			dev_info(s->dev, "%s: FS 0x101b GetClusterSize -> 4096\n", s->tag);
 		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	case 0x101d: /* MD_FS_OTPWrite (blocked: strictly volatile RAM, zero eMMC/OTP writes) */
+	case 0x1020: /* MD_FS_OTPLock (blocked) */
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x%04x OTP write/lock blocked -> -1\n",
+				 s->tag, op_id);
+		w0 = cpu_to_le32((u32)MD_FS_ERROR_RESERVED);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 1, out);
+		break;
+	case 0x101e: /* MD_FS_OTPRead: out=[err(4B), data] */
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x101e OTPRead -> -1\n", s->tag);
+		w0 = cpu_to_le32((u32)MD_FS_ERROR_RESERVED);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ 0, NULL };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
+		break;
+	case 0x101f: /* MD_FS_OTPQueryLength: out=[err(4B), len(4B)] */
+		if (verbose)
+			dev_info(s->dev, "%s: FS 0x101f OTPQueryLength -> -1 (len=0)\n",
+				 s->tag);
+		w0 = cpu_to_le32((u32)MD_FS_ERROR_RESERVED);
+		w1 = cpu_to_le32(0U);
+		out[0] = (struct rpc_tlv_view){ 4, (const u8 *)&w0 };
+		out[1] = (struct rpc_tlv_view){ 4, (const u8 *)&w1 };
+		ret = shadow_fs_send_reply(s, port_idx, op_id, 2, out);
 		break;
 	case 0x1022: { /* MD_FS_CMPT_Read: strictly argc=4, tlv[0]=8B {op_flag, fs_ret} */
 		__le32 t0[2];
@@ -4820,6 +5736,12 @@ static int run_stage6_p1b_s3(struct platform_device *pdev, bool run_at_probe)
 		goto out;
 	}
 
+	if (nvram_seed) {
+		ret = shadow_fs_load_nvram_seed(s->dev, s->tag, s->fs);
+		if (ret)
+			goto out;
+	}
+
 	ret = md1_session_prepare_and_preflight(s, true);
 	if (ret)
 		goto out;
@@ -5198,6 +6120,12 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 		goto err_teardown;
 	}
 
+	if (nvram_seed) {
+		ret = shadow_fs_load_nvram_seed(s->dev, s->tag, s->fs);
+		if (ret)
+			goto err_teardown;
+	}
+
 	ret = md1_session_prepare_and_preflight(s, true);
 	if (ret)
 		goto err_teardown;
@@ -5422,9 +6350,9 @@ static int __init rmx3171_md1_probe_init(void)
 			(persist_wwan_at ? 1 : 0);
 	int ret;
 
-	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d persist_wwan_at=%d)\n",
+	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d persist_wwan_at=%d nvram_seed=%d)\n",
 		test_tags, test_smc, test_pd, test_p1b_ro, test_p1b_s2,
-		test_p1b_s3, test_p2_at, persist_wwan_at);
+		test_p1b_s3, test_p2_at, persist_wwan_at, nvram_seed);
 
 	if (!test_tags && !test_smc && !test_pd && !test_p1b_ro &&
 	    !test_p1b_s2 && !test_p1b_s3 && !test_p2_at && !persist_wwan_at) {
