@@ -85,6 +85,9 @@ static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY("PCM_2_EN",
 			    PCM2_INTF_CON, PCM_EN_SFT, 0,
 			    NULL, 0),
+
+	SND_SOC_DAPM_INPUT("MD1_TO_AFE"),
+	SND_SOC_DAPM_OUTPUT("AFE_TO_MD1"),
 };
 
 static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
@@ -94,6 +97,9 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 
 	{"PCM 2 Playback", NULL, "PCM_2_EN"},
 	{"PCM 2 Capture", NULL, "PCM_2_EN"},
+
+	{"AFE_TO_MD1", NULL, "PCM 2 Playback"},
+	{"PCM 2 Capture", NULL, "MD1_TO_AFE"},
 
 	{"PCM_2_PB_CH1", "DL2_CH1 Switch", "DL2"},
 	{"PCM_2_PB_CH2", "DL2_CH2 Switch", "DL2"},
