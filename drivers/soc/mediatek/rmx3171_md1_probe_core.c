@@ -46,6 +46,8 @@
 #include <linux/unaligned.h>
 #include <linux/wwan.h>
 
+#include "rmx3171_md1_cldma.h"
+
 #define CCCI_TAG_MEM_EXPECTED_ADDR	0x9fff0000ULL
 #define CCCI_TAG_MEM_EXPECTED_SIZE	0x10000ULL
 #define CCCI_TAG_NAME_LEN_V2		64
@@ -452,6 +454,10 @@ static bool persist_wwan_at;
 module_param(persist_wwan_at, bool, 0444);
 MODULE_PARM_DESC(persist_wwan_at, "Stage 8: Phase 2B persistent /dev/wwan0at0 (Q5 ch 12/10) with background CCIF0 loop (SIM-less, zero eMMC)");
 
+static bool enable_cldma;
+module_param(enable_cldma, bool, 0444);
+MODULE_PARM_DESC(enable_cldma, "Phase 3: opt-in CLDMA HIF=0 data rings and WWAN raw-IP netdevs (active only with persist_wwan_at=1)");
+
 static bool nvram_seed;
 module_param(nvram_seed, bool, 0444);
 MODULE_PARM_DESC(nvram_seed, "Pre-seed ephemeral RAM shadow CCCI_FS from firmware rmx3171-md1-nvram.bin before MD1 boot (fail-closed, zero eMMC writes)");
@@ -607,6 +613,7 @@ struct rmx3171_md1_session {
 	struct mutex at_tx_lock; /* Serializes Q5 AT TX framing and tx_seq[12] */
 	spinlock_t at_rx_lock; /* Protects at_port, at_open, at_closing, at_early_rxq */
 	struct wwan_port *at_port;
+	struct rmx3171_cldma *cldma;
 	struct sk_buff_head at_early_rxq;
 	struct task_struct *ccif_thread;
 	u8 *rx_buf;
@@ -5982,6 +5989,7 @@ static int md1_ccif_kthread_fn(void *data)
 		if (READ_ONCE(s->early_fault)) {
 			if (!fault_handled) {
 				fault_handled = true;
+				rmx3171_cldma_md_fault(s->cldma);
 				dev_warn(s->dev, "%s: MD1 fault detected; rejecting AT TX and dumping SMEM diagnostics\n",
 					 s->tag);
 				md1_dump_smem_diag_summary(s, true);
@@ -6029,6 +6037,15 @@ static void md1_persist_wwan_teardown(struct rmx3171_md1_session *s)
 
 	if (!s)
 		return;
+
+	/*
+	 * 0. Tear down CLDMA data plane and WWAN raw-IP netdevs first while
+	 *    cldma-bclk and MD1 are still live.
+	 */
+	if (s->cldma) {
+		rmx3171_cldma_teardown(s->cldma);
+		s->cldma = NULL;
+	}
 
 	/*
 	 * 1. Detach RX delivery first so the CCIF0 kthread can never call
@@ -6197,9 +6214,23 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 	s->at_port = port;
 	spin_unlock(&s->at_rx_lock);
 
+	if (enable_cldma) {
+		struct rmx3171_cldma *cldma;
+
+		cldma = rmx3171_cldma_init(s->pdev, s->cldma_ao, s->cldma_pd);
+		if (IS_ERR(cldma)) {
+			ret = PTR_ERR(cldma);
+			dev_err(s->dev, "%s: CLDMA init failed: %d\n",
+				s->tag, ret);
+			goto err_teardown;
+		}
+		s->cldma = cldma;
+	}
+
 	platform_set_drvdata(pdev, s);
-	dev_info(s->dev, "%s: persistent WWAN AT port ready (Q5 TX=%u RX=%u, hs2=%ums, ephemeral RAM shadow FS)\n",
-		 s->tag, CCCI_CH_AT_TX, CCCI_CH_AT_RX, s->hs2_ms);
+	dev_info(s->dev, "%s: persistent WWAN AT port ready (Q5 TX=%u RX=%u, hs2=%ums, cldma=%u, ephemeral RAM shadow FS)\n",
+		 s->tag, CCCI_CH_AT_TX, CCCI_CH_AT_RX, s->hs2_ms,
+		 !!s->cldma);
 	return 0;
 
 err_teardown:
@@ -6350,14 +6381,21 @@ static int __init rmx3171_md1_probe_init(void)
 			(persist_wwan_at ? 1 : 0);
 	int ret;
 
-	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d persist_wwan_at=%d nvram_seed=%d)\n",
+	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d persist_wwan_at=%d enable_cldma=%d nvram_seed=%d)\n",
 		test_tags, test_smc, test_pd, test_p1b_ro, test_p1b_s2,
-		test_p1b_s3, test_p2_at, persist_wwan_at, nvram_seed);
+		test_p1b_s3, test_p2_at, persist_wwan_at, enable_cldma,
+		nvram_seed);
 
 	if (!test_tags && !test_smc && !test_pd && !test_p1b_ro &&
-	    !test_p1b_s2 && !test_p1b_s3 && !test_p2_at && !persist_wwan_at) {
+	    !test_p1b_s2 && !test_p1b_s3 && !test_p2_at && !persist_wwan_at &&
+	    !enable_cldma) {
 		pr_info("idle load (all opt-in params 0); nothing executed\n");
 		return 0;
+	}
+
+	if (enable_cldma && !persist_wwan_at) {
+		pr_err("enable_cldma=1 requires persist_wwan_at=1\n");
+		return -EINVAL;
 	}
 
 	if (pd_stages > 1) {
