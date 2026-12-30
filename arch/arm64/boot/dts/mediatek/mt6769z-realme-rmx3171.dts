@@ -95,6 +95,14 @@
 		reg = <0 0x40000000 1 0>;
 	};
 
+	reboot-mode {
+		compatible = "nvmem-reboot-mode";
+		nvmem-cells = <&reboot_mode_bootloader>;
+		nvmem-cell-names = "reboot-mode";
+		mode-bootloader = <1>;
+		mode-fastboot = <1>;
+	};
+
 	reg_vsys: regulator-vsys {
 		compatible = "regulator-fixed";
 		regulator-name = "vsys";
@@ -899,6 +907,25 @@
 	vs2-ldo2-supply = <&mt6358_vs2_reg>;
 	vs2-ldo3-supply = <&mt6358_vs2_reg>;
 	vs2-ldo4-supply = <&mt6358_vs2_reg>;
+};
+
+&mt6358rtc {
+	nvmem-layout {
+		compatible = "fixed-layout";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * MT6358 RTC_PDN1 (0x05b4) bit 13 (0x2000) is byte 5, bit 5 of
+		 * the mt6397-rtc NVMEM space. LK checks and auto-clears this
+		 * bit on entering fastboot; the 1-bit cell ensures nvmem-core
+		 * RMW preserves all other RTC_PDN1 bits.
+		 */
+		reboot_mode_bootloader: reboot-mode@5,5 {
+			reg = <5 1>;
+			bits = <5 1>;
+		};
+	};
 };
 
 &pio {
