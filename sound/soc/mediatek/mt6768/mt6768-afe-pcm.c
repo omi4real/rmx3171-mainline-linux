@@ -113,6 +113,7 @@ unsigned int mt6768_rate_transform(struct device *dev,
 {
 	switch (aud_blk) {
 	case MT6768_MEMIF_MOD_DAI:
+	case MT6768_DAI_PCM_2:
 		return dai_memif_rate_transform(dev, rate);
 	default:
 		return mt6768_general_rate_transform(dev, rate);
@@ -980,6 +981,36 @@ static const dai_register_cb dai_register_cbs[] = {
 	mt6768_dai_memif_register,
 };
 
+static snd_pcm_uframes_t
+mt6768_afe_pcm_pointer(struct snd_soc_component *component,
+		       struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+
+	if (id < 0 || id >= afe->memif_size)
+		return 0;
+
+	return mtk_afe_pcm_pointer(component, substream);
+}
+
+static int mt6768_afe_component_probe(struct snd_soc_component *component)
+{
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+
+	snd_soc_component_init_regmap(component, afe->regmap);
+
+	return mtk_afe_add_sub_dai_control(component);
+}
+
+static const struct snd_soc_component_driver mt6768_afe_pcm_platform = {
+	.name = AFE_PCM_NAME,
+	.pointer = mt6768_afe_pcm_pointer,
+	.pcm_new = mtk_afe_pcm_new,
+	.probe = mt6768_afe_component_probe,
+};
+
 static int mt6768_afe_pcm_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1125,7 +1156,7 @@ static int mt6768_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->runtime_resume = mt6768_afe_runtime_resume;
 	afe->runtime_suspend = mt6768_afe_runtime_suspend;
 
-	ret = devm_snd_soc_register_component(dev, &mtk_afe_pcm_platform,
+	ret = devm_snd_soc_register_component(dev, &mt6768_afe_pcm_platform,
 					      NULL, 0);
 	if (ret) {
 		dev_warn(dev, "err_platform\n");
