@@ -46,6 +46,7 @@
 #include <linux/unaligned.h>
 #include <linux/wwan.h>
 
+#include "rmx3171_md1_aud.h"
 #include "rmx3171_md1_cldma.h"
 
 #define CCCI_TAG_MEM_EXPECTED_ADDR	0x9fff0000ULL
@@ -239,6 +240,7 @@
 #define CCCI_CH_SYSTEM_RX		2U
 #define CCCI_CH_SYSTEM_TX		3U
 #define CCCI_CH_AUD_RX			4U
+#define CCCI_CH_AUD_TX			5U
 #define CCCI_CH_MD_LOG_RX		6U
 #define CCCI_CH_AT_RX			10U
 #define CCCI_CH_AT_TX			12U
@@ -460,6 +462,10 @@ static bool enable_cldma;
 module_param(enable_cldma, bool, 0444);
 MODULE_PARM_DESC(enable_cldma, "Phase 3: opt-in CLDMA HIF=0 data rings and WWAN raw-IP netdevs (active only with persist_wwan_at=1)");
 
+static bool enable_aud;
+module_param(enable_aud, bool, 0444);
+MODULE_PARM_DESC(enable_aud, "Opt-in /dev/rmx3171_ccci_aud transport (Q0 TX ch 5 / RX ch 4 + bounded SMEM_USER_RAW_AUDIO mmap; active only with persist_wwan_at=1)");
+
 static bool nvram_seed;
 module_param(nvram_seed, bool, 0444);
 MODULE_PARM_DESC(nvram_seed, "Pre-seed ephemeral RAM shadow CCCI_FS from firmware rmx3171-md1-nvram.bin before MD1 boot (fail-closed, zero eMMC writes)");
@@ -544,6 +550,8 @@ struct rmx3171_md1_session {
 	struct platform_device *pdev;
 	struct device *dev;
 	const char *tag;
+	phys_addr_t smem_phys;
+	size_t smem_res_size;
 	size_t smem_map_size;
 
 	struct platform_device *pmic_pdev;
@@ -612,10 +620,12 @@ struct rmx3171_md1_session {
 
 	/* Persistent WWAN AT (Stage 8) state & synchronization */
 	struct mutex ccif_db_lock; /* Serializes AP_CCIF0 BUSY/TCHNUM writes */
+	struct mutex ccif_q0_tx_lock; /* Serializes CCIF0 Q0 TX ringbuffer writes */
 	struct mutex at_tx_lock; /* Serializes Q5 AT TX framing and tx_seq[12] */
 	spinlock_t at_rx_lock; /* Protects at_port, at_open, at_closing, at_early_rxq */
 	struct wwan_port *at_port;
 	struct rmx3171_cldma *cldma;
+	struct rmx3171_aud *aud;
 	struct sk_buff_head at_early_rxq;
 	struct task_struct *ccif_thread;
 	u8 *rx_buf;
@@ -1879,15 +1889,21 @@ static int ccif_rb_write_pkt_timeout(struct rmx3171_md1_session *s, u32 q,
 	__le32 hdr[2], ftr[2];
 	static const u8 zeros[8] = {};
 	u8 *tx_buf;
+	int ret;
 
 	if (q >= CCIF_RINGQ_COUNT || !s->rb_norm[q])
 		return -EINVAL;
 
+	if (q == 0U)
+		mutex_lock(&s->ccif_q0_tx_lock);
+
 	rb = s->rb_norm[q];
 	rx_len = le32_to_cpu(READ_ONCE(rb->rx_control.length));
 	tx_len = le32_to_cpu(READ_ONCE(rb->tx_control.length));
-	if (tx_len < 32U || data_len > tx_len - 24U)
-		return -ENOSPC;
+	if (tx_len < 32U || data_len > tx_len - 24U) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
 
 	pkg_len = (data_len + 0x17U) & ~7U;
 
@@ -1902,8 +1918,10 @@ static int ccif_rb_write_pkt_timeout(struct rmx3171_md1_session *s, u32 q,
 		w = le32_to_cpu(READ_ONCE(rb->tx_control.write));
 		rmb();
 
-		if (r >= tx_len || w >= tx_len)
-			return -EIO;
+		if (r >= tx_len || w >= tx_len) {
+			ret = -EIO;
+			goto out_unlock;
+		}
 
 		if (r == w)
 			free_sz = tx_len - 1U;
@@ -1914,12 +1932,15 @@ static int ccif_rb_write_pkt_timeout(struct rmx3171_md1_session *s, u32 q,
 
 		if (free_sz > pkg_len)
 			break;
-		if (!wait_ms)
-			return -EAGAIN;
+		if (!wait_ms) {
+			ret = -EAGAIN;
+			goto out_unlock;
+		}
 		if (!time_before(jiffies, deadline)) {
 			dev_warn(s->dev, "%s: ringbuf Q%u full after %ums (free=%u need>%u)\n",
 				 s->tag, q, wait_ms, free_sz, pkg_len);
-			return -ENOSPC;
+			ret = -ENOSPC;
+			goto out_unlock;
 		}
 		usleep_range(100, 200);
 	}
@@ -1945,7 +1966,11 @@ static int ccif_rb_write_pkt_timeout(struct rmx3171_md1_session *s, u32 q,
 	WRITE_ONCE(rb->tx_control.write, cpu_to_le32((w + pkg_len) % tx_len));
 	mb();
 
-	return ccif_ring_doorbell(s, q);
+	ret = ccif_ring_doorbell(s, q);
+out_unlock:
+	if (q == 0U)
+		mutex_unlock(&s->ccif_q0_tx_lock);
+	return ret;
 }
 
 static int ccif_rb_write_pkt(struct rmx3171_md1_session *s, u32 q,
@@ -4601,6 +4626,8 @@ static void md1_drain_ringq(struct rmx3171_md1_session *s, u32 q, u8 *pkt_buf,
 			} else if (ch == CCCI_CH_AT_RX) {
 				md1_handle_at_rx(s, pkt_buf, (u32)dlen, seq,
 						 &hdr);
+			} else if (s->aud && q == 0U && ch == CCCI_CH_AUD_RX) {
+				rmx3171_aud_rx(s->aud, pkt_buf, (u32)dlen);
 			} else {
 				u32 plen = (u32)dlen - sizeof(hdr);
 
@@ -4787,6 +4814,7 @@ static int md1_session_prepare_and_preflight(struct rmx3171_md1_session *s,
 	int ret;
 
 	mutex_init(&s->ccif_db_lock);
+	mutex_init(&s->ccif_q0_tx_lock);
 	mutex_init(&s->at_tx_lock);
 	spin_lock_init(&s->at_rx_lock);
 	skb_queue_head_init(&s->at_early_rxq);
@@ -4927,6 +4955,8 @@ static int md1_session_prepare_and_preflight(struct rmx3171_md1_session *s,
 			s->smem_map_size, ret);
 		return ret ? ret : -EINVAL;
 	}
+	s->smem_phys = smem_res.start;
+	s->smem_res_size = (size_t)resource_size(&smem_res);
 
 	/* Pre-flight hardware ABI safety checks (strictly RO) */
 	regmap_read(s->infracfg, INFRA_AO_MD1_REMAP_LOCK, &lock_val);
@@ -5544,7 +5574,7 @@ static void md1_session_dump_diag(struct rmx3171_md1_session *s,
 		 s->md_let_go_done ?
 		 jiffies_to_msecs(jiffies - s->start_jiffies) : 0,
 		 s->hs2_ms, stats0, stats1);
-	if (include_s3_diag)
+	if (include_s3_diag) {
 		dev_info(dev, "%s: traffic rpc_req=%u rpc_rep=%u fs_req=%u fs_rep=%u at_tx=%u at_rx=%u poll_tx=%u poll_rx=%u other_rx=%u\n",
 			 s->tag, s->rpc_req_cnt, s->rpc_reply_cnt,
 			 s->fs ? s->fs->req_cnt : 0U,
@@ -5552,6 +5582,15 @@ static void md1_session_dump_diag(struct rmx3171_md1_session *s,
 			 s->at_tx_cnt, s->at_rx_cnt,
 			 s->status_poll_tx_cnt, s->status_poll_rx_cnt,
 			 s->other_rx_cnt);
+		if (s->aud) {
+			struct rmx3171_aud_stats aud_stats = {};
+
+			rmx3171_aud_get_stats(s->aud, &aud_stats);
+			dev_info(dev, "%s: aud traffic aud_tx=%u aud_rx=%u aud_drop=%u\n",
+				 s->tag, aud_stats.tx, aud_stats.rx,
+				 aud_stats.drop);
+		}
+	}
 	dev_info(dev, "%s: SPM PCM_REG13=0x%08x(apsrc=%u sleep_n=%u) AP_MDSRC_REQ=0x%08x pwr_sta=(0x%08x,0x%08x)\n",
 		 s->tag, r13, !!(r13 & BIT(3)), !!(r13 & BIT(14)), mdsrc,
 		 pwr_sta, pwr_sta2);
@@ -5988,6 +6027,17 @@ static const struct wwan_port_ops rmx3171_wwan_at_ops = {
 	.tx_blocking = rmx3171_wwan_at_tx_blocking,
 };
 
+static int md1_aud_q0_tx(void *priv, const void *pkt, u32 len,
+			 unsigned int wait_ms)
+{
+	struct rmx3171_md1_session *s = priv;
+
+	if (!s || READ_ONCE(s->early_fault))
+		return -ENODEV;
+
+	return ccif_rb_write_pkt_timeout(s, 0U, pkt, len, wait_ms);
+}
+
 static int md1_ccif_kthread_fn(void *data)
 {
 	struct rmx3171_md1_session *s = data;
@@ -6003,6 +6053,7 @@ static int md1_ccif_kthread_fn(void *data)
 			if (!fault_handled) {
 				fault_handled = true;
 				rmx3171_cldma_md_fault(s->cldma);
+				rmx3171_aud_md_fault(s->aud);
 				dev_warn(s->dev, "%s: MD1 fault detected; rejecting AT TX and dumping SMEM diagnostics\n",
 					 s->tag);
 				md1_dump_smem_diag_summary(s, true);
@@ -6079,6 +6130,10 @@ static void md1_persist_wwan_teardown(struct rmx3171_md1_session *s)
 	if (port)
 		wwan_remove_port(port);
 
+	/* 2b. Wake blocked ccci_aud readers, deregister miscdev, detach TX. */
+	if (s->aud)
+		rmx3171_aud_prepare_teardown(s->aud);
+
 	/* 3. Stop background CCIF0 service kthread cleanly. */
 	if (s->ccif_thread) {
 		atomic_set(&s->kthread_stopping, 1);
@@ -6091,6 +6146,11 @@ static void md1_persist_wwan_teardown(struct rmx3171_md1_session *s)
 	/* 4. Dump final session telemetry while MMIO/SMEM/clocks are still live. */
 	if (s->md_let_go_done)
 		md1_session_dump_diag(s, true);
+
+	if (s->aud) {
+		rmx3171_aud_teardown(s->aud);
+		s->aud = NULL;
+	}
 
 	/*
 	 * 5. Power MD1 down to md1 off-0, free IRQs, reset CCIF0, disable clocks,
@@ -6136,6 +6196,7 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 	s->smem_map_size = MD_SMEM_NCACHE_ACTIVE_END;
 	s->persist_wwan = true;
 	mutex_init(&s->ccif_db_lock);
+	mutex_init(&s->ccif_q0_tx_lock);
 	mutex_init(&s->at_tx_lock);
 	spin_lock_init(&s->at_rx_lock);
 	skb_queue_head_init(&s->at_early_rxq);
@@ -6159,6 +6220,27 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 	ret = md1_session_prepare_and_preflight(s, true);
 	if (ret)
 		goto err_teardown;
+
+	if (enable_aud) {
+		struct rmx3171_aud_config aud_cfg = {
+			.dev = s->dev,
+			.tag = s->tag,
+			.smem_base = s->smem_phys,
+			.smem_size = min_t(size_t, s->smem_res_size,
+					   s->smem_map_size),
+			.q0_tx = md1_aud_q0_tx,
+			.tx_priv = s,
+		};
+
+		s->aud = rmx3171_aud_alloc(&aud_cfg);
+		if (IS_ERR(s->aud)) {
+			ret = PTR_ERR(s->aud);
+			s->aud = NULL;
+			dev_err(s->dev, "%s: ccci_aud alloc failed: %d\n",
+				s->tag, ret);
+			goto err_teardown;
+		}
+	}
 
 	s->ctx->irq_unlimited = true;
 
@@ -6240,10 +6322,16 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 		s->cldma = cldma;
 	}
 
+	if (s->aud) {
+		ret = rmx3171_aud_register(s->aud);
+		if (ret)
+			goto err_teardown;
+	}
+
 	platform_set_drvdata(pdev, s);
-	dev_info(s->dev, "%s: persistent WWAN AT port ready (Q5 TX=%u RX=%u, hs2=%ums, cldma=%u, ephemeral RAM shadow FS)\n",
+	dev_info(s->dev, "%s: persistent WWAN AT port ready (Q5 TX=%u RX=%u, hs2=%ums, cldma=%u, aud=%u, ephemeral RAM shadow FS)\n",
 		 s->tag, CCCI_CH_AT_TX, CCCI_CH_AT_RX, s->hs2_ms,
-		 !!s->cldma);
+		 !!s->cldma, !!s->aud);
 	return 0;
 
 err_teardown:
@@ -6394,20 +6482,25 @@ static int __init rmx3171_md1_probe_init(void)
 			(persist_wwan_at ? 1 : 0);
 	int ret;
 
-	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d persist_wwan_at=%d enable_cldma=%d nvram_seed=%d)\n",
+	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d persist_wwan_at=%d enable_cldma=%d enable_aud=%d nvram_seed=%d)\n",
 		test_tags, test_smc, test_pd, test_p1b_ro, test_p1b_s2,
 		test_p1b_s3, test_p2_at, persist_wwan_at, enable_cldma,
-		nvram_seed);
+		enable_aud, nvram_seed);
 
 	if (!test_tags && !test_smc && !test_pd && !test_p1b_ro &&
 	    !test_p1b_s2 && !test_p1b_s3 && !test_p2_at && !persist_wwan_at &&
-	    !enable_cldma) {
+	    !enable_cldma && !enable_aud) {
 		pr_info("idle load (all opt-in params 0); nothing executed\n");
 		return 0;
 	}
 
 	if (enable_cldma && !persist_wwan_at) {
 		pr_err("enable_cldma=1 requires persist_wwan_at=1\n");
+		return -EINVAL;
+	}
+
+	if (enable_aud && !persist_wwan_at) {
+		pr_err("enable_aud=1 requires persist_wwan_at=1\n");
 		return -EINVAL;
 	}
 
