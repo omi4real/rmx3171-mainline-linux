@@ -228,14 +228,20 @@
 #define CCCI_CH_CONTROL_TX		1U
 #define CCCI_CH_SYSTEM_RX		2U
 #define CCCI_CH_SYSTEM_TX		3U
+#define CCCI_CH_AUD_RX			4U
 #define CCCI_CH_MD_LOG_RX		6U
 #define CCCI_CH_AT_RX			10U
+#define CCCI_CH_AT_TX			12U
 #define CCCI_CH_FS_RX			14U
 #define CCCI_CH_FS_TX			15U
 #define CCCI_CH_RPC_RX			32U
 #define CCCI_CH_RPC_TX			33U
+#define CCCI_CH_IPC_RX			34U
 #define CCCI_CH_POLL_RX			67U
+#define CCCI_CH_STATUS_TX		68U
 #define CCCI_CH_MAX			198U
+
+#define CCCI_SYS_MSG_GET_BATT		0x00000105U
 
 #define CCCI_MAGIC_NUM			0xffffffffU
 #define MD_INIT_START_BOOT		0x00000000U
@@ -298,6 +304,10 @@
 #define P1B_S3_HS2_DEFAULT_MS		30000U
 #define P1B_S3_HS2_MIN_MS		2000U
 #define P1B_S3_HS2_MAX_MS		60000U
+#define P2_AT_SETTLE_MS			1500U
+#define P2_AT_CMD_TIMEOUT_MS		2500U
+#define P2_AT_POST_OK_DRAIN_MS		150U
+#define P2_AT_FINAL_DRAIN_MS		300U
 
 #define CCCI_LK_MPU_MAX_ENTRIES		16U
 
@@ -405,6 +415,10 @@ MODULE_PARM_DESC(test_p1b_s2, "Stage 5: Phase 1B Step 2 MD1 bring-up & AP_CCIF0 
 static bool test_p1b_s3;
 module_param(test_p1b_s3, bool, 0444);
 MODULE_PARM_DESC(test_p1b_s3, "Stage 6: Phase 1B Step 3 AP Runtime Data, CCIF0 RPC/FS stub & HS2 test (SIM-less, zero eMMC)");
+
+static bool test_p2_at;
+module_param(test_p2_at, bool, 0444);
+MODULE_PARM_DESC(test_p2_at, "Stage 7: Phase 2A post-HS2 read-only AT smoke test on Q5 ch 12/10 (SIM-less, zero eMMC)");
 
 static unsigned int p1b_s2_timeout_ms = P1B_S2_HS1_DEFAULT_MS;
 module_param(p1b_s2_timeout_ms, uint, 0444);
@@ -530,6 +544,13 @@ struct rmx3171_md1_session {
 	u32 rpc_req_cnt;
 	u32 rpc_reply_cnt;
 	u32 other_rx_cnt;
+	unsigned int hs2_ms;
+	u32 at_tx_cnt;
+	u32 at_rx_cnt;
+	bool at_cmd_active;
+	bool at_cmd_done;
+	unsigned long at_cmd_start_jiffies;
+	unsigned long at_cmd_done_jiffies;
 	struct shadow_fs_state *fs;
 };
 
@@ -3298,6 +3319,146 @@ static void md1_handle_fs_chunk(struct rmx3171_md1_session *s, const u8 *pkt,
 	}
 }
 
+static const char *md1_ch_name(u16 ch)
+{
+	switch (ch) {
+	case CCCI_CH_CONTROL_RX:
+		return "ccci_ctrl";
+	case CCCI_CH_SYSTEM_RX:
+		return "ccci_sys";
+	case CCCI_CH_AUD_RX:
+		return "ccci_aud";
+	case CCCI_CH_MD_LOG_RX:
+		return "ccci_md_log_ctrl";
+	case CCCI_CH_AT_RX:
+		return "ttyC0_at";
+	case CCCI_CH_FS_RX:
+		return "ccci_fs";
+	case CCCI_CH_RPC_RX:
+		return "ccci_rpc";
+	case CCCI_CH_IPC_RX:
+		return "ccci_ipc";
+	case 57:
+		return "ccci_imsa";
+	case 59:
+		return "ccci_imsdc";
+	case CCCI_CH_POLL_RX:
+		return "ccci_poll";
+	case 167:
+		return "ccci_c2k_agps";
+	case 169:
+		return "ccci_imsm";
+	case 171:
+		return "ccci_woa";
+	default:
+		return "other";
+	}
+}
+
+static void md1_format_ascii_preview(const u8 *buf, u32 len, char *out,
+				     size_t out_sz)
+{
+	size_t pos = 0;
+	u32 i;
+
+	if (!out_sz)
+		return;
+	for (i = 0; i < len && pos + 1 < out_sz; i++) {
+		u8 c = buf[i];
+
+		if (c == '\r') {
+			if (pos + 2 >= out_sz)
+				break;
+			out[pos++] = '\\';
+			out[pos++] = 'r';
+		} else if (c == '\n') {
+			if (pos + 2 >= out_sz)
+				break;
+			out[pos++] = '\\';
+			out[pos++] = 'n';
+		} else if (c >= 0x20 && c <= 0x7e) {
+			out[pos++] = (char)c;
+		} else {
+			out[pos++] = '.';
+		}
+	}
+	out[pos] = '\0';
+}
+
+static int md1_send_sys_msg(struct rmx3171_md1_session *s, u32 msg_id, u32 rsv)
+{
+	struct ccci_header hdr;
+
+	hdr.data[0] = cpu_to_le32(CCCI_MAGIC_NUM);
+	hdr.data[1] = cpu_to_le32(msg_id);
+	hdr.channel = cpu_to_le32(md1_encode_tx_ch_seq(s, CCCI_CH_SYSTEM_TX));
+	hdr.reserved = cpu_to_le32(rsv);
+
+	return ccif_rb_write_pkt(s, 0U, &hdr, sizeof(hdr));
+}
+
+static int md1_send_at_cmd(struct rmx3171_md1_session *s, const char *cmd)
+{
+	u8 pkt[sizeof(struct ccci_header) + 256];
+	struct ccci_header hdr;
+	size_t cmd_len = strlen(cmd);
+	int ret;
+
+	if (!cmd_len || cmd_len > 256)
+		return -EINVAL;
+
+	hdr.data[0] = cpu_to_le32(0);
+	hdr.data[1] = cpu_to_le32(sizeof(hdr) + (u32)cmd_len);
+	hdr.channel = cpu_to_le32(md1_encode_tx_ch_seq(s, CCCI_CH_AT_TX));
+	hdr.reserved = cpu_to_le32(0);
+
+	memcpy(pkt, &hdr, sizeof(hdr));
+	memcpy(pkt + sizeof(hdr), cmd, cmd_len);
+
+	ret = ccif_rb_write_pkt(s, 5U, pkt, sizeof(hdr) + (u32)cmd_len);
+	if (!ret)
+		s->at_tx_cnt++;
+	return ret;
+}
+
+static void md1_handle_at_rx(struct rmx3171_md1_session *s, const u8 *pkt,
+			     u32 pkt_len, u16 seq,
+			     const struct ccci_header *hdr)
+{
+	u32 d1 = le32_to_cpu(hdr->data[1]);
+	u32 total = (d1 >= sizeof(*hdr) && d1 <= pkt_len) ? d1 : pkt_len;
+	u32 plen = total - sizeof(*hdr);
+	const u8 *payload = pkt + sizeof(*hdr);
+	u32 elapsed_ms = jiffies_to_msecs(jiffies - s->start_jiffies);
+	char ascii[256];
+	char raw[257];
+	char lat[32] = "";
+	u32 copy_len = min_t(u32, plen, sizeof(raw) - 1U);
+
+	s->at_rx_cnt++;
+	md1_format_ascii_preview(payload, plen, ascii, sizeof(ascii));
+	if (s->at_cmd_active)
+		scnprintf(lat, sizeof(lat), " (dt=%ums)",
+			  jiffies_to_msecs(jiffies - s->at_cmd_start_jiffies));
+
+	dev_info(s->dev, "%s: +%ums AT RX[%u] seq=%u len=%u%s: \"%s\"\n",
+		 s->tag, elapsed_ms, s->at_rx_cnt, seq, plen, lat, ascii);
+
+	if (s->at_cmd_active && !s->at_cmd_done && copy_len > 0) {
+		memcpy(raw, payload, copy_len);
+		raw[copy_len] = '\0';
+		if (strnstr(raw, "OK\r\n", copy_len) ||
+		    strnstr(raw, "\r\nOK", copy_len) ||
+		    strnstr(raw, "ERROR\r\n", copy_len) ||
+		    strnstr(raw, "\r\nERROR", copy_len) ||
+		    strnstr(raw, "+CME ERROR", copy_len) ||
+		    strnstr(raw, "+CMS ERROR", copy_len)) {
+			s->at_cmd_done = true;
+			s->at_cmd_done_jiffies = jiffies;
+		}
+	}
+}
+
 static void md1_drain_ringq(struct rmx3171_md1_session *s, u32 q, u8 *pkt_buf,
 			    size_t pkt_buf_sz)
 {
@@ -3334,11 +3495,14 @@ static void md1_drain_ringq(struct rmx3171_md1_session *s, u32 q, u8 *pkt_buf,
 
 		if (dlen >= (int)sizeof(struct ccci_header)) {
 			struct ccci_header hdr;
-			u32 w2;
+			u32 w2, d0, d1, rsv;
 			u16 ch, seq;
 
 			memcpy(&hdr, pkt_buf, sizeof(hdr));
 			w2 = le32_to_cpu(hdr.channel);
+			d0 = le32_to_cpu(hdr.data[0]);
+			d1 = le32_to_cpu(hdr.data[1]);
+			rsv = le32_to_cpu(hdr.reserved);
 			ch = w2 & 0xffffU;
 			seq = (w2 >> 16) & 0x7fffU;
 
@@ -3346,13 +3510,63 @@ static void md1_drain_ringq(struct rmx3171_md1_session *s, u32 q, u8 *pkt_buf,
 				md1_handle_rpc_pkt(s, pkt_buf, (u32)dlen);
 			} else if (ch == CCCI_CH_FS_RX) {
 				md1_handle_fs_chunk(s, pkt_buf, (u32)dlen);
+			} else if (ch == CCCI_CH_CONTROL_RX) {
+				unsigned int elapsed_ms =
+					jiffies_to_msecs(jiffies -
+							 s->start_jiffies);
+
+				dev_info(s->dev, "%s: +%ums Q%u CTRL seq=%u len=%d d0=0x%08x d1=0x%08x rsv=0x%08x\n",
+					 s->tag, elapsed_ms, q, seq, dlen,
+					 d0, d1, rsv);
+				if (d0 == CCCI_MAGIC_NUM &&
+				    d1 == MD_INIT_START_BOOT &&
+				    rsv != MD_INIT_CHK_ID &&
+				    !s->hs2_received) {
+					s->hs2_received = true;
+					s->hs2_ms = elapsed_ms;
+					dev_info(s->dev, "%s: +%ums Q0 HS2 (MD_INIT_BOOT_READY) RECEIVED! (ch=%u seq=%u d0=0x%08x d1=0x%08x rsv=0x%08x)\n",
+						 s->tag, elapsed_ms, ch, seq,
+						 d0, d1, rsv);
+				}
+			} else if (ch == CCCI_CH_SYSTEM_RX) {
+				unsigned int elapsed_ms =
+					jiffies_to_msecs(jiffies -
+							 s->start_jiffies);
+
+				dev_info(s->dev, "%s: +%ums Q%u SYS_MSG seq=%u len=%d d0=0x%08x d1=0x%08x rsv=0x%08x\n",
+					 s->tag, elapsed_ms, q, seq, dlen,
+					 d0, d1, rsv);
+				if (d1 == CCCI_SYS_MSG_GET_BATT) {
+					int sret = md1_send_sys_msg(s,
+							CCCI_SYS_MSG_GET_BATT,
+							4000U);
+					dev_info(s->dev, "%s: SYS_MSG 0x105 reply VBAT=4000mV ret=%d\n",
+						 s->tag, sret);
+				}
+			} else if (ch == CCCI_CH_AT_RX) {
+				md1_handle_at_rx(s, pkt_buf, (u32)dlen, seq,
+						 &hdr);
 			} else {
+				u32 plen = (u32)dlen - sizeof(hdr);
+
 				s->other_rx_cnt++;
-				dev_info(s->dev, "%s: Q%u RX ch=%u seq=%u len=%d d0=0x%08x d1=0x%08x rsv=0x%08x\n",
-					 s->tag, q, ch, seq, dlen,
-					 le32_to_cpu(hdr.data[0]),
-					 le32_to_cpu(hdr.data[1]),
-					 le32_to_cpu(hdr.reserved));
+				if (plen > 0) {
+					char ascii[64];
+
+					md1_format_ascii_preview(
+						pkt_buf + sizeof(hdr),
+						min_t(u32, plen, 48U),
+						ascii, sizeof(ascii));
+					dev_info(s->dev, "%s: Q%u RX ch=%u(%s) seq=%u len=%d d0=0x%08x d1=0x%08x rsv=0x%08x hex=%*ph ascii=\"%s\"\n",
+						 s->tag, q, ch, md1_ch_name(ch),
+						 seq, dlen, d0, d1, rsv,
+						 (int)min_t(u32, plen, 24U),
+						 pkt_buf + sizeof(hdr), ascii);
+				} else {
+					dev_info(s->dev, "%s: Q%u RX ch=%u(%s) seq=%u len=%d d0=0x%08x d1=0x%08x rsv=0x%08x\n",
+						 s->tag, q, ch, md1_ch_name(ch),
+						 seq, dlen, d0, d1, rsv);
+				}
 			}
 		}
 	}
@@ -4221,30 +4435,35 @@ static void md1_session_dump_diag(struct rmx3171_md1_session *s,
 	regmap_read(s->scpsys, SPM_PWR_STATUS_2ND, &pwr_sta2);
 
 	if (include_s3_diag) {
-		if (s->hs2_received)
-			verdict = "HS2_PASS";
-		else if (s->early_fault)
+		bool is_p2_at = !strcmp(s->tag, "p2_at");
+
+		if (s->early_fault)
 			verdict = "EARLY_MD_FAULT";
 		else if (!s->hs1_received)
 			verdict = "TIMEOUT_NO_HS1";
-		else
+		else if (!s->hs2_received)
 			verdict = "TIMEOUT_NO_HS2";
+		else if (is_p2_at)
+			verdict = (s->at_tx_cnt == 5 && s->at_rx_cnt > 0) ?
+				  "AT_PASS" : "HS2_PASS_AT_NO_RX";
+		else
+			verdict = "HS2_PASS";
 	} else {
 		verdict = s->hs1_received ? "HS1_PASS" :
 			  (s->early_fault ? "EARLY_MD_FAULT" : "TIMEOUT_NO_HS1");
 	}
 
-	dev_info(dev, "%s: final verdict=%s elapsed=%ums BOOT_STATS=(0x%08x,0x%08x)\n",
+	dev_info(dev, "%s: final verdict=%s elapsed=%ums hs2_ms=%u BOOT_STATS=(0x%08x,0x%08x)\n",
 		 s->tag, verdict,
 		 s->md_let_go_done ?
 		 jiffies_to_msecs(jiffies - s->start_jiffies) : 0,
-		 stats0, stats1);
+		 s->hs2_ms, stats0, stats1);
 	if (include_s3_diag)
-		dev_info(dev, "%s: traffic rpc_req=%u rpc_rep=%u fs_req=%u fs_rep=%u other_rx=%u\n",
+		dev_info(dev, "%s: traffic rpc_req=%u rpc_rep=%u fs_req=%u fs_rep=%u at_tx=%u at_rx=%u other_rx=%u\n",
 			 s->tag, s->rpc_req_cnt, s->rpc_reply_cnt,
 			 s->fs ? s->fs->req_cnt : 0U,
 			 s->fs ? s->fs->reply_cnt : 0U,
-			 s->other_rx_cnt);
+			 s->at_tx_cnt, s->at_rx_cnt, s->other_rx_cnt);
 	dev_info(dev, "%s: SPM PCM_REG13=0x%08x(apsrc=%u sleep_n=%u) AP_MDSRC_REQ=0x%08x pwr_sta=(0x%08x,0x%08x)\n",
 		 s->tag, r13, !!(r13 & BIT(3)), !!(r13 & BIT(14)), mdsrc,
 		 pwr_sta, pwr_sta2);
@@ -4344,8 +4563,77 @@ out:
 	return ret;
 }
 
-static int run_stage6_p1b_s3(struct platform_device *pdev)
+static void md1_service_ccif_tick(struct rmx3171_md1_session *s, u8 *rx_buf,
+				  size_t rx_buf_sz)
 {
+	u32 pending, ex_mask, wdt_cnt, live_rchnum, q;
+	unsigned int elapsed_ms;
+
+	wait_for_completion_timeout(&s->ctx->ev_comp, msecs_to_jiffies(20));
+	elapsed_ms = jiffies_to_msecs(jiffies - s->start_jiffies);
+	md1_session_poll_boot_stats(s);
+
+	/* Direct poll fallback for any un-ACKed hardware bits */
+	live_rchnum = readl(s->ap_ccif0 + APCCIF_RCHNUM);
+	if (live_rchnum) {
+		atomic_or(live_rchnum, &s->ctx->ccif_rx_mask);
+		if (live_rchnum & 0xffff0000U)
+			atomic_or(live_rchnum & 0xffff0000U,
+				  &s->ctx->ccif_ex_mask);
+		writel(live_rchnum, s->ap_ccif0 + APCCIF_ACK);
+	}
+
+	/* Atomically consume all lower-16 pending bits (Q0..Q7 + D2H_SRAM) */
+	pending = (u32)atomic_fetch_andnot(0x0000ffffU, &s->ctx->ccif_rx_mask);
+	ex_mask = atomic_read(&s->ctx->ccif_ex_mask);
+	wdt_cnt = atomic_read(&s->ctx->wdt_irq_cnt);
+
+	/* Drain CCIF0 normal ringqueues (Q0..Q6); always probe Q0/Q1/Q4/Q5 */
+	for (q = 0; q < 7; q++) {
+		if ((pending & BIT(q)) || q == 0 || q == 1 || q == 4 || q == 5)
+			md1_drain_ringq(s, q, rx_buf, rx_buf_sz);
+	}
+
+	/* Fallback check on D2H_SRAM (bit 15) for HS2 (rsv != 0x5555ffff) */
+	if (pending & BIT(CCIF_D2H_SRAM_BIT)) {
+		u32 d0, d1, w2, rsv;
+
+		ccif_sram_read_aligned32(s->ap_ccif0, 0, s->sram_snap,
+					 APCCIF_SRAM_WORDS);
+		d0 = s->sram_snap[0];
+		d1 = s->sram_snap[1];
+		w2 = s->sram_snap[2];
+		rsv = s->sram_snap[3];
+
+		dev_info(s->dev, "%s: +%ums D2H_SRAM d0=0x%08x d1=0x%08x ch=%u seq=%u rsv=0x%08x\n",
+			 s->tag, elapsed_ms, d0, d1, w2 & 0xffffU,
+			 (w2 >> 16) & 0x7fffU, rsv);
+		if (d1 == MD_INIT_START_BOOT && rsv != MD_INIT_CHK_ID &&
+		    !s->hs2_received) {
+			s->hs2_received = true;
+			s->hs2_ms = elapsed_ms;
+			dev_info(s->dev, "%s: +%ums AP_CCIF0 SRAM HS2 (MD_INIT_BOOT_READY) RECEIVED!\n",
+				 s->tag, elapsed_ms);
+		}
+	}
+
+	if (wdt_cnt || (ex_mask & BIT(CCIF_D2H_EX_INIT_BIT)) ||
+	    (ex_mask & BIT(CCIF_D2H_SEQ_ERR_BIT))) {
+		s->early_fault = true;
+		dev_warn(s->dev, "%s: +%ums MD exception/WDT/seq_err (wdt=%u ex_mask=0x%08x)\n",
+			 s->tag, elapsed_ms, wdt_cnt, ex_mask);
+	}
+}
+
+static int run_stage6_p1b_s3(struct platform_device *pdev, bool run_at_probe)
+{
+	static const char *const at_cmds[] = {
+		"AT\r",
+		"ATI\r",
+		"AT+CGMR\r",
+		"AT+CPIN?\r",
+		"AT+CFUN?\r",
+	};
 	struct rmx3171_md1_session *s;
 	unsigned int hs1_ms = clamp(p1b_s2_timeout_ms, P1B_S2_HS1_MIN_MS,
 				    P1B_S2_HS1_MAX_MS);
@@ -4356,7 +4644,11 @@ static int run_stage6_p1b_s3(struct platform_device *pdev)
 	int ret;
 
 	dev_info(&pdev->dev,
-		 "=== Stage 6: Phase 1B Step 3 AP Runtime Data V2, CCIF0 RPC/FS Stub & HS2 (SIM-less, zero eMMC, hs1=%u ms, hs2=%u ms) ===\n",
+		 "=== Stage %u: %s (SIM-less, zero eMMC, hs1=%u ms, hs2=%u ms) ===\n",
+		 run_at_probe ? 7U : 6U,
+		 run_at_probe ?
+		 "Phase 2A Post-HS2 Read-Only AT Smoke Test (Q5 ch 12/10)" :
+		 "Phase 1B Step 3 AP Runtime Data V2, CCIF0 RPC/FS Stub & HS2",
 		 hs1_ms, hs2_ms);
 
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
@@ -4365,7 +4657,7 @@ static int run_stage6_p1b_s3(struct platform_device *pdev)
 
 	s->pdev = pdev;
 	s->dev = &pdev->dev;
-	s->tag = "p1b_s3";
+	s->tag = run_at_probe ? "p2_at" : "p1b_s3";
 	s->smem_map_size = MD_SMEM_NCACHE_ACTIVE_END;
 
 	s->fs = shadow_fs_alloc();
@@ -4400,68 +4692,72 @@ static int run_stage6_p1b_s3(struct platform_device *pdev)
 	if (ret)
 		goto dump;
 
-	/* Bounded HS2 event loop servicing CCIF0 Q0..Q6 (RPC Q1, FS Q4) + D2H_SRAM */
+	/* Phase 1: Wait for HS2 on Q0 ch=0 (or D2H_SRAM fallback) */
 	deadline = jiffies + msecs_to_jiffies(hs2_ms);
 	while (time_before(jiffies, deadline)) {
-		u32 pending, ex_mask, wdt_cnt, live_rchnum, q;
-		unsigned int elapsed_ms;
+		md1_service_ccif_tick(s, rx_buf, 4096);
+		if (s->hs2_received || s->early_fault)
+			break;
+	}
 
-		wait_for_completion_timeout(&s->ctx->ev_comp,
-					    msecs_to_jiffies(20));
-		elapsed_ms = jiffies_to_msecs(jiffies - s->start_jiffies);
-		md1_session_poll_boot_stats(s);
+	/* Phase 2 (opt-in test_p2_at=1): settle, capture URCs, send read-only AT probes */
+	if (run_at_probe && s->hs2_received && !s->early_fault) {
+		unsigned long settle_end =
+			jiffies + msecs_to_jiffies(P2_AT_SETTLE_MS);
+		unsigned long drain_end;
+		size_t i;
 
-		/* Direct poll fallback for any un-ACKed hardware bits */
-		live_rchnum = readl(s->ap_ccif0 + APCCIF_RCHNUM);
-		if (live_rchnum) {
-			atomic_or(live_rchnum, &s->ctx->ccif_rx_mask);
-			if (live_rchnum & 0xffff0000U)
-				atomic_or(live_rchnum & 0xffff0000U,
-					  &s->ctx->ccif_ex_mask);
-			writel(live_rchnum, s->ap_ccif0 + APCCIF_ACK);
-		}
+		dev_info(s->dev, "%s: settling %ums to capture initial post-HS2 URCs...\n",
+			 s->tag, P2_AT_SETTLE_MS);
+		while (time_before(jiffies, settle_end) && !s->early_fault)
+			md1_service_ccif_tick(s, rx_buf, 4096);
 
-		/* Atomically consume all lower-16 pending bits (Q0..Q7 + D2H_SRAM) */
-		pending = (u32)atomic_fetch_andnot(0x0000ffffU,
-						   &s->ctx->ccif_rx_mask);
-		ex_mask = atomic_read(&s->ctx->ccif_ex_mask);
-		wdt_cnt = atomic_read(&s->ctx->wdt_irq_cnt);
+		for (i = 0; i < ARRAY_SIZE(at_cmds) && !s->early_fault; i++) {
+			char cmd_disp[64];
+			unsigned long cmd_deadline;
+			int tx_ret;
 
-		/* Drain CCIF0 normal ringqueues (Q0..Q6); also probe Q1/Q4 on every tick */
-		for (q = 0; q < 7; q++) {
-			if ((pending & BIT(q)) || q == 1 || q == 4)
-				md1_drain_ringq(s, q, rx_buf, 4096);
-		}
+			md1_format_ascii_preview((const u8 *)at_cmds[i],
+						 (u32)strlen(at_cmds[i]),
+						 cmd_disp, sizeof(cmd_disp));
+			s->at_cmd_active = true;
+			s->at_cmd_done = false;
+			s->at_cmd_start_jiffies = jiffies;
+			dev_info(s->dev, "%s: +%ums AT TX[%zu/%zu]: \"%s\"\n",
+				 s->tag,
+				 jiffies_to_msecs(jiffies - s->start_jiffies),
+				 i + 1, ARRAY_SIZE(at_cmds), cmd_disp);
 
-		/* Check D2H_SRAM (bit 15) for HS2 (rsv != 0x5555ffff) */
-		if (pending & BIT(CCIF_D2H_SRAM_BIT)) {
-			u32 d0, d1, w2, rsv;
-
-			ccif_sram_read_aligned32(s->ap_ccif0, 0, s->sram_snap,
-						 APCCIF_SRAM_WORDS);
-			d0 = s->sram_snap[0];
-			d1 = s->sram_snap[1];
-			w2 = s->sram_snap[2];
-			rsv = s->sram_snap[3];
-
-			dev_info(s->dev, "%s: +%ums D2H_SRAM d0=0x%08x d1=0x%08x ch=%u seq=%u rsv=0x%08x\n",
-				 s->tag, elapsed_ms, d0, d1, w2 & 0xffffU,
-				 (w2 >> 16) & 0x7fffU, rsv);
-			if (d1 == MD_INIT_START_BOOT && rsv != MD_INIT_CHK_ID) {
-				s->hs2_received = true;
-				dev_info(s->dev, "%s: +%ums AP_CCIF0 HS2 (MD_INIT_BOOT_READY) RECEIVED!\n",
-					 s->tag, elapsed_ms);
+			tx_ret = md1_send_at_cmd(s, at_cmds[i]);
+			if (tx_ret) {
+				dev_warn(s->dev, "%s: AT TX[%zu/%zu] failed: %d\n",
+					 s->tag, i + 1, ARRAY_SIZE(at_cmds),
+					 tx_ret);
+				s->at_cmd_active = false;
 				break;
 			}
+
+			cmd_deadline = jiffies +
+				       msecs_to_jiffies(P2_AT_CMD_TIMEOUT_MS);
+			while (time_before(jiffies, cmd_deadline) &&
+			       !s->early_fault) {
+				md1_service_ccif_tick(s, rx_buf, 4096);
+				if (s->at_cmd_done &&
+				    !time_before(jiffies,
+						 s->at_cmd_done_jiffies +
+						 msecs_to_jiffies(P2_AT_POST_OK_DRAIN_MS)))
+					break;
+			}
+			if (!s->at_cmd_done && !s->early_fault)
+				dev_warn(s->dev, "%s: AT TX[%zu/%zu] timed out after %ums\n",
+					 s->tag, i + 1, ARRAY_SIZE(at_cmds),
+					 P2_AT_CMD_TIMEOUT_MS);
+			s->at_cmd_active = false;
 		}
 
-		if (wdt_cnt || (ex_mask & BIT(CCIF_D2H_EX_INIT_BIT)) ||
-		    (ex_mask & BIT(CCIF_D2H_SEQ_ERR_BIT))) {
-			s->early_fault = true;
-			dev_warn(s->dev, "%s: +%ums MD exception/WDT/seq_err (wdt=%u ex_mask=0x%08x)\n",
-				 s->tag, elapsed_ms, wdt_cnt, ex_mask);
-			break;
-		}
+		drain_end = jiffies + msecs_to_jiffies(P2_AT_FINAL_DRAIN_MS);
+		while (time_before(jiffies, drain_end) && !s->early_fault)
+			md1_service_ccif_tick(s, rx_buf, 4096);
 	}
 
 dump:
@@ -4481,8 +4777,11 @@ static int rmx3171_md1_pd_probe(struct platform_device *pdev)
 	struct clk *clk_cldma, *clk_ccif_ap, *clk_ccif_md;
 	int ret;
 
+	if (test_p2_at)
+		return run_stage6_p1b_s3(pdev, true);
+
 	if (test_p1b_s3)
-		return run_stage6_p1b_s3(pdev);
+		return run_stage6_p1b_s3(pdev, false);
 
 	if (test_p1b_s2)
 		return run_stage5_p1b_s2(pdev);
@@ -4589,21 +4888,21 @@ static struct platform_driver rmx3171_md1_pd_driver = {
 static int __init rmx3171_md1_probe_init(void)
 {
 	int pd_stages = (test_pd ? 1 : 0) + (test_p1b_s2 ? 1 : 0) +
-			(test_p1b_s3 ? 1 : 0);
+			(test_p1b_s3 ? 1 : 0) + (test_p2_at ? 1 : 0);
 	int ret;
 
-	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d)\n",
+	pr_info("loaded (test_tags=%d test_smc=%d test_pd=%d test_p1b_ro=%d test_p1b_s2=%d test_p1b_s3=%d test_p2_at=%d)\n",
 		test_tags, test_smc, test_pd, test_p1b_ro, test_p1b_s2,
-		test_p1b_s3);
+		test_p1b_s3, test_p2_at);
 
 	if (!test_tags && !test_smc && !test_pd && !test_p1b_ro &&
-	    !test_p1b_s2 && !test_p1b_s3) {
+	    !test_p1b_s2 && !test_p1b_s3 && !test_p2_at) {
 		pr_info("idle load (all test_* params 0); nothing executed\n");
 		return 0;
 	}
 
 	if (pd_stages > 1) {
-		pr_err("test_pd, test_p1b_s2, and test_p1b_s3 are mutually exclusive; run one stage at a time\n");
+		pr_err("test_pd, test_p1b_s2, test_p1b_s3, and test_p2_at are mutually exclusive; run one stage at a time\n");
 		return -EINVAL;
 	}
 
@@ -4623,7 +4922,9 @@ static int __init rmx3171_md1_probe_init(void)
 		ret = platform_driver_register(&rmx3171_md1_pd_driver);
 		if (ret) {
 			pr_err("stage%u: platform_driver_register failed: %d\n",
-			       test_p1b_s3 ? 6U : (test_p1b_s2 ? 5U : 3U), ret);
+			       test_p2_at ? 7U :
+			       (test_p1b_s3 ? 6U : (test_p1b_s2 ? 5U : 3U)),
+			       ret);
 			return ret;
 		}
 		pd_drv_registered = true;
