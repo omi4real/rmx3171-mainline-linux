@@ -1956,8 +1956,16 @@ static int md1_prepare_and_send_runtime_data(struct rmx3171_md1_session *s)
 	ap_rt_fset[12] = 0x02; /* MISC_INFO_C2K */
 	ap_rt_fset[13] = 0x03; /* MD_IMAGE_START_MEMORY */
 	ap_rt_fset[14] = 0x02; /* EE_AFTER_EPOF (SMEM_USER 16) */
-	ap_rt_fset[15] = 0x02; /* CCB_SHARE_MEMORY */
-	ap_rt_fset[16] = 0x02; /* DHL_RAW_SHARE_MEMORY */
+	/*
+	 * Disable optional F15 (CCB_SHARE_MEMORY) and F16 (DHL_RAW_SHARE_MEMORY)
+	 * together: userspace CCB_CTRL initialization (port_ccb_ioctl) is absent
+	 * in kernel-only probe, so F15=0x02 triggers ccci_shm_srv_init assert at
+	 * ccci_shm_bm.c:571 (dl_page_size==0). Disabling both hits md1rom's
+	 * built-in dhl_dynamic_ccb_buffer_setting reason=3 clean-skip path.
+	 * F30 (POST_DUMP, SMEM_USER 22) has size=0 in stock RMX3171 SMEM table.
+	 */
+	ap_rt_fset[15] = 0x01; /* CCB_SHARE_MEMORY: disabled (no userspace CCB_CTRL init) */
+	ap_rt_fset[16] = 0x01; /* DHL_RAW_SHARE_MEMORY: disabled together with F15 (dhl_ccb reason=3) */
 	ap_rt_fset[17] = 0x02; /* LWA_NETD_SHARE_MEMORY */
 	ap_rt_fset[18] = 0x02; /* USB_SHARE_MEMORY (SMEM_USER 8) */
 	ap_rt_fset[19] = 0x02; /* MISC_19 */
@@ -1971,7 +1979,7 @@ static int md1_prepare_and_send_runtime_data(struct rmx3171_md1_session *s)
 	ap_rt_fset[27] = 0x02; /* MULTI_MPU (selects V2 SRAM reply) */
 	ap_rt_fset[28] = 0x02; /* CCISM_MCU_EXP (SMEM_USER 20, mandatory!) */
 	ap_rt_fset[29] = 0x01; /* PHY_CAP (absent on RMX3171) */
-	ap_rt_fset[30] = 0x02; /* POST_DUMP (SMEM_USER 22) */
+	ap_rt_fset[30] = 0x01; /* POST_DUMP (SMEM_USER 22 size=0 in stock layout) */
 	ap_rt_fset[31] = 0x01; /* WIFI_PROXY (SMEM_USER 24) */
 	ap_rt_fset[32] = 0x03; /* MTEE (0 -> disabled) */
 
@@ -4126,6 +4134,36 @@ static void md1_dump_smem_diag_summary(struct rmx3171_md1_session *s,
 
 	md1_dump_emm_trace(s, MD_SMEM_EMM_C0_TRACE_OFF, "EMM_C0");
 	md1_dump_emm_trace(s, MD_SMEM_EMM_C1_TRACE_OFF, "EMM_C1");
+
+	{
+		const u8 *mdss = base + MD_SMEM_MDSS_DBG_OFF;
+		char file[97] = {};
+		char task[13] = {};
+		u32 line = get_unaligned_le32(mdss + 0x170U);
+		u32 p1 = get_unaligned_le32(mdss + 0x174U);
+		u32 p2 = get_unaligned_le32(mdss + 0x178U);
+		u32 p3 = get_unaligned_le32(mdss + 0x17cU);
+		u32 pc = get_unaligned_le32(mdss + 0x180U);
+		u32 j;
+
+		for (j = 0; j < sizeof(file) - 1U; j++) {
+			u8 c = mdss[0x070U + j];
+
+			if (!c)
+				break;
+			file[j] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+		}
+		for (j = 0; j < sizeof(task) - 1U; j++) {
+			u8 c = mdss[0x284U + j];
+
+			if (!c)
+				break;
+			task[j] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+		}
+		if (line || pc || file[0])
+			dev_info(s->dev, "%s: MDSS_DBG assert file='%s' line=%u(0x%x) pc=0x%08x task='%s' p=(0x%x,0x%x,0x%x)\n",
+				 s->tag, file, line, line, pc, task, p1, p2, p3);
+	}
 
 	{
 		u32 w0 = get_unaligned_le32(base + MD_SMEM_EX_LOG_OFF);
