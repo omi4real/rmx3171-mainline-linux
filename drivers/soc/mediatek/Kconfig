@@ -92,10 +92,13 @@ config MTK_SOCINFO
 config MTK_RMX3171_MD1_PROBE
 	tristate "RMX3171 MT6768 MD1 opt-in read-only probe"
 	depends on ARCH_MEDIATEK && OF && ARM64
+	depends on WWAN || WWAN=n
 	default n
 	help
 	  Build a manual-load diagnostic module for inspecting the LK CCCI
-	  tag memory, probing read-only TF-A SiP SMCs, and toggling the MD1
-	  power domain on Realme Narzo 30A (RMX3171).
+	  tag memory, probing read-only TF-A SiP SMCs, toggling the MD1
+	  power domain, and optionally exposing an opt-in WWAN AT control
+	  port (/dev/wwan0at0) backed by an ephemeral in-RAM shadow FS on
+	  Realme Narzo 30A (RMX3171).
 
 endmenu
