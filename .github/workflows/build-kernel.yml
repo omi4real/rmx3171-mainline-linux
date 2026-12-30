@@ -109,6 +109,10 @@ jobs:
             CONFIG_UCLAMP_TASK=y \
             CONFIG_UCLAMP_TASK_GROUP=y \
             CONFIG_MTK_RMX3171_MD1_PROBE=m \
+            CONFIG_RTC_DRV_MT6397=y \
+            CONFIG_RTC_NVMEM=y \
+            CONFIG_NVMEM_LAYOUTS=y \
+            CONFIG_NVMEM_REBOOT_MODE=y \
             CONFIG_DEBUG_INFO_NONE=y; do
             grep -qx "$opt" .config || { echo "Missing required option: $opt"; exit 1; }
           done

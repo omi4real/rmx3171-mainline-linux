@@ -5,7 +5,6 @@
 */
 
 #include <linux/array_size.h>
-#include <linux/bitfield.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/mt6397/core.h>
@@ -245,12 +244,23 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.set_alarm  = mtk_rtc_set_alarm,
 };
 
+struct mtk_rtc_nvram_byte {
+	u32 reg;
+	u8 shift;
+};
+
 /*
- * The spare byte of each of these registers, in the order a board addresses
- * them as RTC_NEW_SPARE0 to RTC_NEW_SPARE3.
+ * Byte layout exposed via the battery-backed RTC NVMEM provider:
+ * - Bytes 0..3: RTC_NEW_SPARE0..3 (high byte of RTC_AL_HOU/DOM/DOW/MTH)
+ * - Bytes 4..5: RTC_PDN1 low/high bytes (16-bit little-endian boot flags)
  */
-static const u32 mtk_rtc_spare_reg[] = {
-	RTC_AL_HOU, RTC_AL_DOM, RTC_AL_DOW, RTC_AL_MTH,
+static const struct mtk_rtc_nvram_byte mtk_rtc_nvram_map[] = {
+	{ RTC_AL_HOU, 8 },
+	{ RTC_AL_DOM, 8 },
+	{ RTC_AL_DOW, 8 },
+	{ RTC_AL_MTH, 8 },
+	{ RTC_PDN1,   0 },
+	{ RTC_PDN1,   8 },
 };
 
 static int mtk_rtc_nvram_read(void *priv, unsigned int offset, void *val,
@@ -261,20 +271,23 @@ static int mtk_rtc_nvram_read(void *priv, unsigned int offset, void *val,
 	u32 data;
 	int ret = 0;
 
-	if (offset >= ARRAY_SIZE(mtk_rtc_spare_reg) ||
-	    bytes > ARRAY_SIZE(mtk_rtc_spare_reg) - offset)
+	if (offset >= ARRAY_SIZE(mtk_rtc_nvram_map) ||
+	    bytes > ARRAY_SIZE(mtk_rtc_nvram_map) - offset)
 		return -EINVAL;
 
 	mutex_lock(&rtc->lock);
 
 	while (bytes--) {
+		const struct mtk_rtc_nvram_byte *entry =
+			&mtk_rtc_nvram_map[offset++];
+
 		ret = regmap_read(rtc->regmap,
-				  rtc->addr_base + mtk_rtc_spare_reg[offset++],
+				  rtc->addr_base + entry->reg,
 				  &data);
 		if (ret)
 			break;
 
-		*buf++ = FIELD_GET(RTC_SPARE_MASK, data);
+		*buf++ = (data >> entry->shift) & 0xff;
 	}
 
 	mutex_unlock(&rtc->lock);
@@ -289,26 +302,33 @@ static int mtk_rtc_nvram_write(void *priv, unsigned int offset, void *val,
 	u8 *buf = val;
 	int ret = 0;
 
-	if (offset >= ARRAY_SIZE(mtk_rtc_spare_reg) ||
-	    bytes > ARRAY_SIZE(mtk_rtc_spare_reg) - offset)
+	if (offset >= ARRAY_SIZE(mtk_rtc_nvram_map) ||
+	    bytes > ARRAY_SIZE(mtk_rtc_nvram_map) - offset)
 		return -EINVAL;
+
+	if (!bytes)
+		return 0;
 
 	mutex_lock(&rtc->lock);
 
 	while (bytes--) {
+		const struct mtk_rtc_nvram_byte *entry =
+			&mtk_rtc_nvram_map[offset++];
+		u32 mask = 0xffU << entry->shift;
+		u32 data = (u32)(*buf++) << entry->shift;
+
 		ret = regmap_update_bits(rtc->regmap,
-					 rtc->addr_base + mtk_rtc_spare_reg[offset++],
-					 RTC_SPARE_MASK,
-					 FIELD_PREP(RTC_SPARE_MASK, *buf++));
+					 rtc->addr_base + entry->reg,
+					 mask, data);
 		if (ret)
 			goto out;
 	}
 
 	/*
 	 * None of it reaches the always-on domain until the write trigger,
-	 * which commits every pending alarm register at once -- so this runs
-	 * under the same lock the alarm paths take, rather than landing in
-	 * the middle of one of them.
+	 * which commits every pending RTC shadow register at once -- so this
+	 * runs under the same lock the alarm paths take, rather than landing
+	 * in the middle of one of them.
 	 */
 	ret = mtk_rtc_write_trigger(rtc);
 out:
@@ -325,7 +345,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 		.name = "mt6397_rtc_spare",
 		.word_size = 1,
 		.stride = 1,
-		.size = ARRAY_SIZE(mtk_rtc_spare_reg),
+		.size = ARRAY_SIZE(mtk_rtc_nvram_map),
 		.type = NVMEM_TYPE_BATTERY_BACKED,
 		.reg_read = mtk_rtc_nvram_read,
 		.reg_write = mtk_rtc_nvram_write,
