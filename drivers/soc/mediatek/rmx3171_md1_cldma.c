@@ -76,9 +76,10 @@
 #define CLDMA_AP_SO_CFG			0x400U
 #define CLDMA_AP_SO_START_ADDR(q)	(0x404U + 4U * (q))
 #define CLDMA_AP_SO_START_ADDR_4MSB	0x40cU
+#define CLDMA_AP_SO_STATUS		0x414U
 #define CLDMA_AP_SO_MTU_SIZE		0x418U
 
-#define CLDMA_SO_CFG_CS_EN		BIT(0)
+#define CLDMA_SO_CFG_OUT_EN		BIT(0)
 
 /* AP_PDN (0x1021b000) RX (OUT) command registers */
 #define CLDMA_AP_SO_START_CMD		0x404U
@@ -396,11 +397,13 @@ static void cldma_kick_txq(struct rmx3171_cldma *cldma, u8 qid)
 		if (!cldma->tx_started) {
 			writel(CLDMA_BM_ALL_QUEUE,
 			       cldma->ap_pdn + CLDMA_AP_UL_START_CMD);
+			(void)readl(cldma->ap_pdn + CLDMA_AP_UL_START_CMD);
 			cldma->tx_started = true;
 		} else if (!(readl(cldma->ap_pdn + CLDMA_AP_UL_STATUS) &
 			     BIT(qid))) {
 			writel(BIT(qid),
 			       cldma->ap_pdn + CLDMA_AP_UL_RESUME_CMD);
+			(void)readl(cldma->ap_pdn + CLDMA_AP_UL_RESUME_CMD);
 		}
 	}
 	spin_unlock_irqrestore(&cldma->kick_lock, flags);
@@ -631,9 +634,11 @@ static int rmx3171_cldma_rx_poll(struct napi_struct *napi, int budget)
 	cldma_ack_ip_busy(cldma);
 
 	if (atomic_xchg(&cldma->rx_empty_seen, 0) &&
-	    !READ_ONCE(cldma->stopping))
-		writel(CLDMA_BM_ALL_QUEUE,
-		       cldma->ap_pdn + CLDMA_AP_SO_RESUME_CMD);
+	    !READ_ONCE(cldma->stopping) &&
+	    !(readl(cldma->ap_ao + CLDMA_AP_SO_STATUS) & BIT(0))) {
+		writel(BIT(0), cldma->ap_pdn + CLDMA_AP_SO_RESUME_CMD);
+		(void)readl(cldma->ap_pdn + CLDMA_AP_SO_RESUME_CMD);
+	}
 
 	if (work_done < budget && napi_complete_done(napi, work_done)) {
 		if (!READ_ONCE(cldma->stopping)) {
@@ -1204,9 +1209,9 @@ static void cldma_program_hw_rings(struct rmx3171_cldma *cldma)
 	writel(ul_4msb, cldma->ap_pdn + CLDMA_AP_UL_START_ADDR_4MSB);
 	writel(ul_4msb, cldma->ap_ao + CLDMA_AP_UL_START_ADDR_BK_4MSB);
 
-	/* Configure RX SO_CFG (ensure GPD checksum check disabled) & SO_MTU_SIZE */
+	/* Enable AP OUTCLDMA RX (SO_CFG BIT(0) per stock cldma_reset()) & MTU */
 	so_cfg_orig = readl(cldma->ap_ao + CLDMA_AP_SO_CFG);
-	so_cfg = so_cfg_orig & ~CLDMA_SO_CFG_CS_EN;
+	so_cfg = so_cfg_orig | CLDMA_SO_CFG_OUT_EN;
 	writel(so_cfg, cldma->ap_ao + CLDMA_AP_SO_CFG);
 
 	so_mtu_orig = readl(cldma->ap_ao + CLDMA_AP_SO_MTU_SIZE);

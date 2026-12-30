@@ -118,6 +118,8 @@
 #define MT6358_DCXO_CW23		0x07be
 #define MT6358_BUCK_VMODEM_DBG0		0x159e
 #define MT6358_BUCK_VMODEM_ELR0		0x15a6
+#define MT6358_LDO_VSIM1_CON0		0x1d48
+#define MT6358_LDO_VSIM2_CON0		0x1d5c
 #define MT6358_VMODEM_BOOT_UV		750000
 #define MT6358_VMODEM_MIN_SAFE_UV	700000
 #define MT6358_VMODEM_BOOT_VOSEL	0x28U /* 500000 + 0x28 * 6250 = 750000 uV */
@@ -4704,6 +4706,17 @@ static void md1_session_teardown(struct rmx3171_md1_session *s,
 		}
 		regulator_disable(s->vmodem);
 		s->vmodem_enabled = false;
+	}
+
+	if (s->pmic_rm) {
+		unsigned int vsim1_c0 = 0, vsim2_c0 = 0;
+
+		regmap_update_bits(s->pmic_rm, MT6358_LDO_VSIM1_CON0, BIT(0), 0);
+		regmap_update_bits(s->pmic_rm, MT6358_LDO_VSIM2_CON0, BIT(0), 0);
+		regmap_read(s->pmic_rm, MT6358_LDO_VSIM1_CON0, &vsim1_c0);
+		regmap_read(s->pmic_rm, MT6358_LDO_VSIM2_CON0, &vsim2_c0);
+		dev_info(s->dev, "%s: teardown: cleared VSIM1/VSIM2 EN (con0=0x%04x,0x%04x)\n",
+			 s->tag, vsim1_c0, vsim2_c0);
 	}
 
 	if (s->spm_md_bclk_set) {
