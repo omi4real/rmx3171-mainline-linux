@@ -1204,6 +1204,30 @@
 		};
 	};
 
+	gpslna_pins_init: gpslna-init-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO53__FUNC_GPIO53>;
+			bias-disable;
+			output-low;
+		};
+	};
+
+	gpslna_pins_oh: gpslna-oh-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO53__FUNC_GPIO53>;
+			bias-disable;
+			output-high;
+		};
+	};
+
+	gpslna_pins_ol: gpslna-ol-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO53__FUNC_GPIO53>;
+			bias-disable;
+			output-low;
+		};
+	};
+
 	i2c0_pins: i2c0-pins {
 		pins-bus {
 			pinmux = <PINMUX_GPIO83__FUNC_SCL0>,
@@ -1616,6 +1640,12 @@
 		vcn28-supply = <&mt6358_vcn28_reg>;
 		vcn33_bt-supply = <&mt6358_vcn33_reg>;
 		vcn33_wifi-supply = <&mt6358_vcn33_reg>;
+		pinctrl-names = "default", "gps_lna_state_init",
+				"gps_lna_state_oh", "gps_lna_state_ol";
+		pinctrl-0 = <&gpslna_pins_init>;
+		pinctrl-1 = <&gpslna_pins_init>;
+		pinctrl-2 = <&gpslna_pins_oh>;
+		pinctrl-3 = <&gpslna_pins_ol>;
 	};
 
 	wifi: wifi@18000000 {
