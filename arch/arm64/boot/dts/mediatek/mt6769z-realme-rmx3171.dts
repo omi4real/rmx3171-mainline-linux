@@ -103,6 +103,19 @@
 		mode-fastboot = <1>;
 	};
 
+	/* External 2.8V AVDD LDO for rear main camera (OV13B10, GPIO107 EN) */
+	reg_cam0_avdd: regulator-cam0-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam0_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 107 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&reg_vsys>;
+		pinctrl-0 = <&cam0_avdd_pins>;
+		pinctrl-names = "default";
+	};
+
 	reg_vsys: regulator-vsys {
 		compatible = "regulator-fixed";
 		regulator-name = "vsys";
@@ -666,6 +679,50 @@
 	};
 };
 
+&i2c2 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	/* Rear main AF VCM: FittingPower FP5516 (DW9768-compatible register map) */
+	vcm@c {
+		compatible = "dongwoon,dw9768";
+		reg = <0x0c>;
+		vdd-supply = <&mt6358_vldo28_reg>;
+		vin-supply = <&mt6358_vcamio_reg>;
+	};
+
+	/* Rear 13 MP main camera: OmniVision OV13B10 (Qtech Pascal-I module) */
+	camera@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;
+		pinctrl-0 = <&cam0_pins>;
+		pinctrl-names = "default";
+		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
+		dovdd-supply = <&mt6358_vcamio_reg>;
+		avdd-supply = <&reg_cam0_avdd>;
+		dvdd-supply = <&mt6358_vcamd_reg>;
+		reset-gpios = <&pio 109 GPIO_ACTIVE_LOW>;
+
+		port {
+			endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <560000000>;
+			};
+		};
+	};
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c4_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
 &i2c5 {
 	clock-frequency = <400000>;
 	pinctrl-0 = <&i2c5_pins>;
@@ -877,6 +934,21 @@
 	regulator-always-on;
 };
 
+&mt6358_vcama1_reg {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&mt6358_vcamd_reg {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <1200000>;
+};
+
+&mt6358_vldo28_reg {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
 &mt6358_vdram2_reg {
 	regulator-always-on;
 };
@@ -1002,6 +1074,50 @@
 		};
 	};
 
+	cam0_avdd_pins: cam0-avdd-pins {
+		pins-en {
+			pinmux = <PINMUX_GPIO107__FUNC_GPIO107>;
+			bias-disable;
+		};
+	};
+
+	cam0_pins: cam0-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO108__FUNC_CMMCLK2>;
+			drive-strength = <2>;
+		};
+
+		pins-rst {
+			pinmux = <PINMUX_GPIO109__FUNC_GPIO109>;
+			bias-disable;
+		};
+	};
+
+	cam1_pins: cam1-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO100__FUNC_CMMCLK1>;
+			drive-strength = <2>;
+		};
+
+		pins-ctrl {
+			pinmux = <PINMUX_GPIO102__FUNC_GPIO102>,
+				 <PINMUX_GPIO98__FUNC_GPIO98>;
+			bias-disable;
+		};
+	};
+
+	cam2_pins: cam2-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO111__FUNC_CMMCLK3>;
+			drive-strength = <2>;
+		};
+
+		pins-rst {
+			pinmux = <PINMUX_GPIO112__FUNC_GPIO112>;
+			bias-disable;
+		};
+	};
+
 	flashlight_pins: flashlight-pins {
 		pins-strobe {
 			pinmux = <PINMUX_GPIO152__FUNC_GPIO152>;
@@ -1029,6 +1145,24 @@
 		pins-bus {
 			pinmux = <PINMUX_GPIO84__FUNC_SCL1>,
 				 <PINMUX_GPIO81__FUNC_SDA1>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	i2c2_pins: i2c2-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO103__FUNC_SCL2>,
+				 <PINMUX_GPIO104__FUNC_SDA2>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	i2c4_pins: i2c4-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO105__FUNC_SCL4>,
+				 <PINMUX_GPIO106__FUNC_SDA4>;
 			bias-pull-up;
 			input-enable;
 		};

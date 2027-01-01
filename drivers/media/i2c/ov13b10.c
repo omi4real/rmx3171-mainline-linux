@@ -573,9 +573,17 @@ static const char * const ov13b10_test_pattern_menu[] = {
 #define OV13B10_LINK_FREQ_560MHZ	560000000ULL
 #define OV13B10_LINK_FREQ_INDEX_0	0
 
-#define OV13B10_EXT_CLK			19200000
+#define OV13B10_EXT_CLK_19_2MHZ		19200000
+#define OV13B10_EXT_CLK_24MHZ		24000000
 #define OV13B10_4_DATA_LANES		4
 #define OV13B10_2_DATA_LANES		2
+
+/* 24 MHz XVCLK PLL override for 560 MHz link / 1120 Mbps/lane */
+static const struct ov13b10_reg ov13b10_pll_24mhz_regs[] = {
+	{0x0303, 0x01},
+	{0x0305, 0x46},
+	{0x0325, 0x50},
+};
 
 /*
  * pixel_rate = data_rate * nr_of_lanes / bits_per_pixel
@@ -715,6 +723,7 @@ struct ov13b10 {
 	struct v4l2_ctrl_handler ctrl_handler;
 
 	struct clk *img_clk;
+	unsigned long xclk_freq;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov13b10_supply_names)];
 	struct gpio_desc *reset;
 
@@ -1192,6 +1201,9 @@ static int ov13b10_identify_module(struct ov13b10 *ov13b)
 	}
 
 	ov13b->identified = true;
+	dev_info(ov13b->dev,
+		 "identified OV13B10 sensor (chip id 0x%06x, xclk %lu Hz)\n",
+		 val, ov13b->xclk_freq);
 
 	return 0;
 }
@@ -1201,11 +1213,10 @@ static int ov13b10_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ov13b10 *ov13b10 = to_ov13b10(sd);
 
+	clk_disable_unprepare(ov13b10->img_clk);
 	gpiod_set_value_cansleep(ov13b10->reset, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ov13b10_supply_names),
 			       ov13b10->supplies);
-
-	clk_disable_unprepare(ov13b10->img_clk);
 
 	return 0;
 }
@@ -1216,22 +1227,29 @@ static int ov13b10_power_on(struct device *dev)
 	struct ov13b10 *ov13b10 = to_ov13b10(sd);
 	int ret;
 
-	ret = clk_prepare_enable(ov13b10->img_clk);
-	if (ret < 0) {
-		dev_err(dev, "failed to enable imaging clock: %d", ret);
-		return ret;
-	}
+	gpiod_set_value_cansleep(ov13b10->reset, 1);
 	ret = regulator_bulk_enable(ARRAY_SIZE(ov13b10_supply_names),
 				    ov13b10->supplies);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable regulators\n");
-		clk_disable_unprepare(ov13b10->img_clk);
 		return ret;
 	}
 
+	usleep_range(1000, 1500);
 	gpiod_set_value_cansleep(ov13b10->reset, 0);
-	/* 5ms to wait ready after XSHUTDN assert */
-	usleep_range(5000, 5500);
+	/* >= 6 ms ready delay after XSHUTDN deassert */
+	usleep_range(6000, 7000);
+
+	ret = clk_prepare_enable(ov13b10->img_clk);
+	if (ret < 0) {
+		dev_err(dev, "failed to enable imaging clock: %d\n", ret);
+		gpiod_set_value_cansleep(ov13b10->reset, 1);
+		regulator_bulk_disable(ARRAY_SIZE(ov13b10_supply_names),
+				       ov13b10->supplies);
+		return ret;
+	}
+
+	usleep_range(10000, 11000);
 
 	return 0;
 }
@@ -1260,6 +1278,20 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 	if (ret) {
 		dev_err(ov13b->dev, "%s failed to set plls\n", __func__);
 		return ret;
+	}
+
+	if (ov13b->xclk_freq == OV13B10_EXT_CLK_24MHZ) {
+		struct ov13b10_reg_list pll_24mhz = {
+			.num_of_regs = ARRAY_SIZE(ov13b10_pll_24mhz_regs),
+			.regs = ov13b10_pll_24mhz_regs,
+		};
+
+		ret = ov13b10_write_reg_list(ov13b, &pll_24mhz);
+		if (ret) {
+			dev_err(ov13b->dev, "%s failed to set 24MHz plls\n",
+				__func__);
+			return ret;
+		}
 	}
 
 	/* Apply default values of current mode */
@@ -1481,7 +1513,7 @@ static int ov13b10_get_pm_resources(struct ov13b10 *ov13b)
 	int ret;
 
 	ov13b->reset = devm_gpiod_get_optional(ov13b->dev, "reset",
-					       GPIOD_OUT_LOW);
+					       GPIOD_OUT_HIGH);
 	if (IS_ERR(ov13b->reset))
 		return dev_err_probe(ov13b->dev, PTR_ERR(ov13b->reset),
 				     "failed to get reset gpio\n");
@@ -1492,10 +1524,11 @@ static int ov13b10_get_pm_resources(struct ov13b10 *ov13b)
 				     "failed to get imaging clock\n");
 
 	freq = clk_get_rate(ov13b->img_clk);
-	if (freq != OV13B10_EXT_CLK)
+	if (freq != OV13B10_EXT_CLK_19_2MHZ && freq != OV13B10_EXT_CLK_24MHZ)
 		return dev_err_probe(ov13b->dev, -EINVAL,
 				     "external clock %lu is not supported\n",
 				     freq);
+	ov13b->xclk_freq = freq;
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(ov13b10_supply_names); i++)
 		ov13b->supplies[i].supply = ov13b10_supply_names[i];
@@ -1689,6 +1722,8 @@ static void ov13b10_remove(struct i2c_client *client)
 	ov13b10_free_controls(ov13b);
 
 	pm_runtime_disable(ov13b->dev);
+	if (!pm_runtime_status_suspended(ov13b->dev))
+		ov13b10_power_off(ov13b->dev);
 	pm_runtime_set_suspended(ov13b->dev);
 }
 
@@ -1706,11 +1741,18 @@ static const struct acpi_device_id ov13b10_acpi_ids[] = {
 MODULE_DEVICE_TABLE(acpi, ov13b10_acpi_ids);
 #endif
 
+static const struct of_device_id ov13b10_of_match[] = {
+	{ .compatible = "ovti,ov13b10" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, ov13b10_of_match);
+
 static struct i2c_driver ov13b10_i2c_driver = {
 	.driver = {
 		.name = "ov13b10",
 		.pm = pm_ptr(&ov13b10_pm_ops),
 		.acpi_match_table = ACPI_PTR(ov13b10_acpi_ids),
+		.of_match_table = ov13b10_of_match,
 	},
 	.probe = ov13b10_probe,
 	.remove = ov13b10_remove,
