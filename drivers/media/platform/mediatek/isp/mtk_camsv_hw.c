@@ -212,22 +212,52 @@ void mtk_camsv_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev)
 
 void mtk_camsv_cmos_vf_hw_disable(struct mtk_cam_dev *cam_dev)
 {
+	u32 tg_sof_cnt, tg_inter_st, tmp;
 	unsigned int fbc_val;
 
-	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE,
-			     mtk_camsv_tg_read(cam_dev, CAMSV_TG_SEN_MODE) &
-			     ~CAMSV_TG_SEN_MODE_CMOS_EN);
+	tg_sof_cnt = mtk_camsv_tg_read(cam_dev, CAMSV_TG_SOF_CNT);
+	tg_inter_st = mtk_camsv_tg_read(cam_dev, CAMSV_TG_INTER_ST);
+
+	if (!cam_dev->done_cnt)
+		dev_warn(cam_dev->dev,
+			 "stream off with 0 frames captured (irqs=%u errs=%u last_status=%08x tg_sof_cnt=%u tg_inter_st=%08x)\n",
+			 cam_dev->irq_cnt, cam_dev->err_cnt,
+			 cam_dev->last_status, tg_sof_cnt, tg_inter_st);
+
+	mtk_camsv_write(cam_dev, CAMSV_INT_EN, 0);
+
 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_VF_CON,
-			     mtk_camsv_tg_read(cam_dev, CAMSV_TG_VF_CON) &
-			     ~CAMSV_TG_VF_CON_VFDATA_EN);
+			   mtk_camsv_tg_read(cam_dev, CAMSV_TG_VF_CON) &
+			   ~CAMSV_TG_VF_CON_VFDATA_EN);
+	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE,
+			   mtk_camsv_tg_read(cam_dev, CAMSV_TG_SEN_MODE) &
+			   ~CAMSV_TG_SEN_MODE_CMOS_EN);
+
 	if (cam_dev->conf->has_fbc) {
 		fbc_val = mtk_camsv_read(cam_dev, CAMSV_IMGO_FBC);
 		fbc_val &= ~CAMSV_IMGO_FBC_EN;
 		mtk_camsv_write(cam_dev, CAMSV_IMGO_FBC, fbc_val);
 	}
+
+	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN, 0);
+
+	mtk_camsv_write(cam_dev, CAMSV_SW_CTL, CAMSV_IMGO_RST_TRIG);
+	if (readl_poll_timeout_atomic(cam_dev->regs + CAMSV_SW_CTL, tmp,
+				      tmp == (CAMSV_IMGO_RST_TRIG |
+					      CAMSV_IMGO_RST_ST), 10, 200))
+		dev_warn(cam_dev->dev, "IMGO stop reset timeout, SW_CTL %08x\n",
+			 tmp);
+	mtk_camsv_write(cam_dev, CAMSV_SW_CTL, 0x0U);
+	mtk_camsv_write(cam_dev, CAMSV_SW_CTL, CAMSV_SW_RST);
+	mtk_camsv_write(cam_dev, CAMSV_SW_CTL, 0x0U);
+
+	mtk_camsv_write(cam_dev, CAMSV_CLK_EN, 0);
+
+	synchronize_irq(cam_dev->irq);
+
 	dev_dbg(cam_dev->dev, "stream off: irqs %u frames %u scratch %u errors %u last status %08x\n",
-		 cam_dev->irq_cnt, cam_dev->done_cnt, cam_dev->scratch_cnt,
-		 cam_dev->err_cnt, cam_dev->last_status);
+		cam_dev->irq_cnt, cam_dev->done_cnt, cam_dev->scratch_cnt,
+		cam_dev->err_cnt, cam_dev->last_status);
 }
 
 /*
@@ -428,8 +458,8 @@ static irqreturn_t isp_irq_camsv(int irq, void *data)
 
 	if (cam_dev->irq_cnt <= 5)
 		dev_dbg(cam_dev->dev, "irq #%u status %08x TG_INTER_ST %08x\n",
-			 cam_dev->irq_cnt, irq_status,
-			 mtk_camsv_tg_read(cam_dev, 0x4c));
+			cam_dev->irq_cnt, irq_status,
+			mtk_camsv_tg_read(cam_dev, CAMSV_TG_INTER_ST));
 
 	if (!(irq_status & CAMSV_IRQ_PASS1_DON))
 		return IRQ_HANDLED;

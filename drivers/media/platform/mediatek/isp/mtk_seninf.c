@@ -909,11 +909,13 @@ static void mtk_seninf_lens_set(struct mtk_seninf_input *input, bool on)
 	}
 }
 
-static void mtk_seninf_start(struct mtk_seninf *priv,
+static int mtk_seninf_start(struct mtk_seninf *priv,
 			    struct v4l2_subdev_state *state,
 			    struct mtk_seninf_input *input,
 			    struct mtk_seninf_mux *mux)
 {
+	int ret;
+
 	if (priv->conf->init_top_ctrl) {
 		/* As the ChromeOS MT8183 driver: SENINF_PCLK_EN | SENINF2_PCLK_EN. */
 		mtk_seninf_write(priv, SENINF_TOP_CTRL,
@@ -921,7 +923,11 @@ static void mtk_seninf_start(struct mtk_seninf *priv,
 				 SENINF_TOP_CTRL_SENINF2_PCLK_EN);
 	}
 
-	phy_power_on(input->phy);
+	ret = phy_power_on(input->phy);
+	if (ret) {
+		dev_err(priv->dev, "failed to power on PHY: %d\n", ret);
+		return ret;
+	}
 
 	mtk_seninf_lens_set(input, true);
 
@@ -933,9 +939,12 @@ static void mtk_seninf_start(struct mtk_seninf *priv,
 
 	if (test_pattern)
 		mtk_seninf_test_pattern(input, mux, state);
+
+	return 0;
 }
 
-static void mtk_seninf_stop(struct mtk_seninf_input *input)
+static void mtk_seninf_stop(struct mtk_seninf_input *input,
+			    struct mtk_seninf_mux *mux)
 {
 	unsigned int val;
 
@@ -947,6 +956,9 @@ static void mtk_seninf_stop(struct mtk_seninf_input *input)
 		 SENINF_CSI2_CTL_DATA_LANE1_EN |
 		 SENINF_CSI2_CTL_DATA_LANE0_EN);
 	mtk_seninf_input_write(input, SENINF_CSI2_CTL, val);
+
+	mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, SENINF_MUX_EN, 0);
+	mtk_seninf_input_update(input, SENINF_CTRL, SENINF_EN, 0);
 
 	mtk_seninf_lens_set(input, false);
 
@@ -984,6 +996,9 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 
 	input = &priv->inputs[sink_pad];
 	mux = &priv->muxes[pad - priv->conf->nb_inputs];
+	source = input->source_sd;
+	if (!source || !input->source_pad)
+		return -ENOLINK;
 
 	ret = pm_runtime_resume_and_get(priv->dev);
 	if (ret < 0) {
@@ -992,9 +1007,10 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 	}
 
 	/* Start the SENINF first and then the source. */
-	mtk_seninf_start(priv, state, input, mux);
+	ret = mtk_seninf_start(priv, state, input, mux);
+	if (ret)
+		goto err_pm_put;
 
-	source = input->source_sd;
 	ret = v4l2_subdev_enable_streams(source, input->source_pad->index, BIT(0));
 	if (ret) {
 		dev_err(priv->dev, "failed to start source %s: %d\n",
@@ -1005,9 +1021,9 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 	return 0;
 
 err_no_stream:
-	mtk_seninf_stop(input);
-	pm_runtime_mark_last_busy(priv->dev);
-	pm_runtime_put_autosuspend(priv->dev);
+	mtk_seninf_stop(input, mux);
+err_pm_put:
+	pm_runtime_put_sync(priv->dev);
 
 	return ret;
 }
@@ -1018,16 +1034,17 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 {
 	struct mtk_seninf *priv = sd_to_mtk_seninf(sd);
 	struct mtk_seninf_input *input;
+	struct mtk_seninf_mux *mux;
 	struct v4l2_subdev *source;
 	u32 sink_pad;
-	int ret;
+	int ret = 0;
 
 	/* Stream control can only operate on source pads. */
 	if (pad < priv->conf->nb_inputs ||
 	    pad >= priv->conf->nb_inputs + priv->conf->nb_outputs)
 		return -EINVAL;
 
-	/* Locate the SENINF input.*/
+	/* Locate the SENINF input. */
 	ret = v4l2_subdev_routing_find_opposite_end(&state->routing, pad,
 						    0, &sink_pad, NULL);
 	if (ret) {
@@ -1037,17 +1054,20 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 	}
 
 	input = &priv->inputs[sink_pad];
-
+	mux = &priv->muxes[pad - priv->conf->nb_inputs];
 	source = input->source_sd;
-	ret = v4l2_subdev_disable_streams(source, input->source_pad->index, BIT(0));
-	if (ret)
-		dev_err(priv->dev,
-			"failed to stop source %s: %d\n",
-			source->entity.name, ret);
 
-	mtk_seninf_stop(input);
-	pm_runtime_mark_last_busy(priv->dev);
-	pm_runtime_put_autosuspend(priv->dev);
+	if (source && input->source_pad) {
+		ret = v4l2_subdev_disable_streams(source,
+						  input->source_pad->index,
+						  BIT(0));
+		if (ret)
+			dev_err(priv->dev, "failed to stop source %s: %d\n",
+				source->entity.name, ret);
+	}
+
+	mtk_seninf_stop(input, mux);
+	pm_runtime_put_sync(priv->dev);
 	return ret;
 }
 

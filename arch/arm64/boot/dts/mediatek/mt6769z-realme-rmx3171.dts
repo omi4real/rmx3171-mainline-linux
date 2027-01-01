@@ -706,6 +706,8 @@
 		avdd-supply = <&reg_cam0_avdd>;
 		dvdd-supply = <&mt6358_vcamd_reg>;
 		reset-gpios = <&pio 109 GPIO_ACTIVE_LOW>;
+		orientation = <1>;
+		rotation = <90>;
 		lens-focus = <&cam0_vcm>;
 
 		port {

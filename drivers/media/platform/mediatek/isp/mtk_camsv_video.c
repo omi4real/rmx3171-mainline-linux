@@ -536,7 +536,6 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 
 fail_no_stream:
 	video_device_pipeline_stop(&vdev->vdev);
-	mtk_cam_vb2_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
 fail_pm_put:
 	mtk_camsv_cmos_vf_hw_disable(cam);
 	mtk_cam_vb2_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
@@ -553,12 +552,13 @@ static void mtk_cam_vb2_stop_streaming(struct vb2_queue *vq)
 	struct mtk_cam_video_device *vdev =
 		vb2_queue_to_mtk_cam_video_device(vq);
 
-	/* Disable CMOS and VF */
-	mtk_camsv_cmos_vf_hw_disable(cam);
-
+	/* Stop sensor and SENINF first so no new CSI-2 packets arrive */
 	v4l2_subdev_disable_streams(&cam->subdev,
 				    cam->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
 				    BIT(0));
+
+	/* Quiesce TG/IMGO DMA, mask IRQs, and synchronize_irq() */
+	mtk_camsv_cmos_vf_hw_disable(cam);
 
 	mtk_cam_vb2_return_all_buffers(cam, VB2_BUF_STATE_ERROR);
 
