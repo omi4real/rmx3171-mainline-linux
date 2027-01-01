@@ -14,6 +14,12 @@
 #include <dt-bindings/clock/mediatek,mt6768-infracfg-ao.h>
 #include <dt-bindings/clock/mediatek,mt6768-mcucfg.h>
 #include <dt-bindings/clock/mediatek,mt6768-mfgcfg.h>
+#include <dt-bindings/clock/mediatek,mt6768-mipi0a.h>
+#include <dt-bindings/clock/mediatek,mt6768-mipi0b.h>
+#include <dt-bindings/clock/mediatek,mt6768-mipi1a.h>
+#include <dt-bindings/clock/mediatek,mt6768-mipi1b.h>
+#include <dt-bindings/clock/mediatek,mt6768-mipi2a.h>
+#include <dt-bindings/clock/mediatek,mt6768-mipi2b.h>
 #include <dt-bindings/clock/mediatek,mt6768-mmsys.h>
 #include <dt-bindings/clock/mediatek,mt6768-topckgen.h>
 #include <dt-bindings/clock/mediatek,mt6768-vdecsys.h>
@@ -1900,6 +1906,7 @@
 			reg = <0 0x11009000 0 0x1000>,
 			      <0 0x11000180 0 0x180>;
 			interrupts = <GIC_SPI 107 IRQ_TYPE_LEVEL_LOW>;
+			mediatek,ch-offset = <0x100>;
 			clocks = <&infracfg_ao CLK_INFRA_I2C_AP>,
 				 <&infracfg_ao CLK_INFRA_AP_DMA>;
 			clock-names = "main", "dma";
@@ -1981,6 +1988,7 @@
 			reg = <0 0x1100f000 0 0x1000>,
 			      <0 0x11000300 0 0x100>;
 			interrupts = <GIC_SPI 108 IRQ_TYPE_LEVEL_LOW>;
+			mediatek,ch-offset = <0x100>;
 			clocks = <&infracfg_ao CLK_INFRA_I2C_AP>,
 				 <&infracfg_ao CLK_INFRA_AP_DMA>;
 			clock-names = "main", "dma";
@@ -2010,6 +2018,7 @@
 			reg = <0 0x11011000 0 0x1000>,
 			      <0 0x11000400 0 0x180>;
 			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_LOW>;
+			mediatek,ch-offset = <0x100>;
 			clocks = <&infracfg_ao CLK_INFRA_I2C_AP>,
 				 <&infracfg_ao CLK_INFRA_AP_DMA>;
 			clock-names = "main", "dma";
@@ -2224,6 +2233,50 @@
 			compatible = "mediatek,mt6768-mipi2b", "syscon";
 			reg = <0 0x11c15000 0 0x1000>;
 			#clock-cells = <1>;
+		};
+
+		/*
+		 * Separate simple-bus avoids unit-address collision with the
+		 * mipi_rx_csi*a/b clock syscons at the same MMIO bases.
+		 */
+		csi-rx-phys {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+
+			mipi_csi0: phy@11c10000 {
+				compatible = "mediatek,mt6768-csi-rx";
+				reg = <0 0x11c10000 0 0x2000>;
+				clocks = <&mipi_rx_csi0a CLK_MIPI0A_CSR_CSI_EN_0A>,
+					 <&mipi_rx_csi0b CLK_MIPI0B_CSR_CSI_EN_0B>,
+					 <&apmixedsys CLK_APMIXED_MIPIC0_26M>;
+				num-lanes = <4>;
+				phy-type = <PHY_TYPE_DPHY>;
+				#phy-cells = <0>;
+			};
+
+			mipi_csi1: phy@11c12000 {
+				compatible = "mediatek,mt6768-csi-rx";
+				reg = <0 0x11c12000 0 0x2000>;
+				clocks = <&mipi_rx_csi1a CLK_MIPI1A_CSR_CSI_EN_1A>,
+					 <&mipi_rx_csi1b CLK_MIPI1B_CSR_CSI_EN_1B>,
+					 <&apmixedsys CLK_APMIXED_MIPIC1_26M>;
+				num-lanes = <4>;
+				phy-type = <PHY_TYPE_DPHY>;
+				#phy-cells = <0>;
+			};
+
+			mipi_csi2: phy@11c14000 {
+				compatible = "mediatek,mt6768-csi-rx";
+				reg = <0 0x11c14000 0 0x2000>;
+				clocks = <&mipi_rx_csi2a CLK_MIPI2A_CSR_CSI_EN_2A>,
+					 <&mipi_rx_csi2b CLK_MIPI2B_CSR_CSI_EN_2B>,
+					 <&apmixedsys CLK_APMIXED_MIPIC1_26M>;
+				num-lanes = <4>;
+				phy-type = <PHY_TYPE_DPHY>;
+				#phy-cells = <0>;
+			};
 		};
 
 		mipi_tx0: dsi-phy@11c80000 {
@@ -2772,6 +2825,156 @@
 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
 			mediatek,larb-id = <3>;
 			mediatek,smi = <&smi_common>;
+		};
+
+		seninf: seninf@1a040000 {
+			compatible = "mediatek,mt6768-seninf";
+			reg = <0 0x1a040000 0 0x4000>;
+			clocks = <&camsys CLK_CAM_SENINF>,
+				 <&topckgen CLK_TOP_SENINF_SEL>;
+			clock-names = "camsys", "top_mux";
+			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+			phys = <&mipi_csi0>, <&mipi_csi1>, <&mipi_csi2>;
+			phy-names = "csi0", "csi1", "csi2";
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					seninf_in0_ep: endpoint {
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					seninf_in1_ep: endpoint {
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					seninf_in2_ep: endpoint {
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					seninf_in3_ep: endpoint {
+					};
+				};
+
+				port@4 {
+					reg = <4>;
+					seninf_out0_ep: endpoint {
+					};
+				};
+
+				port@5 {
+					reg = <5>;
+					seninf_out1_ep: endpoint {
+					};
+				};
+
+				port@6 {
+					reg = <6>;
+					seninf_out2_ep: endpoint {
+					};
+				};
+			};
+		};
+
+		/*
+		 * MT6768 CAMSV windows verified against stock camera_isp.c and
+		 * Samsung ISP4: top = base+0x10, IMGO = base+0x220, TG = base+0x4f0.
+		 */
+		camsv0: camsv@1a050010 {
+			compatible = "mediatek,mt6768-camsv";
+			reg = <0 0x1a050010 0 0x40>,
+			      <0 0x1a050220 0 0x28>,
+			      <0 0x1a0504f0 0 0x90>;
+			interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&camsys CLK_CAM_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV0>;
+			clock-names = "cam", "camtg", "camsv";
+			iommus = <&iommu M4U_PORT_CAM_IMGO>,
+				 <&iommu M4U_PORT_CAM_SOC0>,
+				 <&iommu M4U_PORT_CAM_SOC1>,
+				 <&iommu M4U_PORT_CAM_SOC2>;
+			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					camsv0_in_ep: endpoint {
+					};
+				};
+			};
+		};
+
+		camsv1: camsv@1a051010 {
+			compatible = "mediatek,mt6768-camsv";
+			reg = <0 0x1a051010 0 0x40>,
+			      <0 0x1a051220 0 0x28>,
+			      <0 0x1a0514f0 0 0x90>;
+			interrupts = <GIC_SPI 259 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&camsys CLK_CAM_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV1>;
+			clock-names = "cam", "camtg", "camsv";
+			iommus = <&iommu M4U_PORT_CAM_IMGO>,
+				 <&iommu M4U_PORT_CAM_SOC0>,
+				 <&iommu M4U_PORT_CAM_SOC1>,
+				 <&iommu M4U_PORT_CAM_SOC2>;
+			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					camsv1_in_ep: endpoint {
+					};
+				};
+			};
+		};
+
+		camsv2: camsv@1a052010 {
+			compatible = "mediatek,mt6768-camsv";
+			reg = <0 0x1a052010 0 0x40>,
+			      <0 0x1a052220 0 0x28>,
+			      <0 0x1a0524f0 0 0x90>;
+			interrupts = <GIC_SPI 256 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&camsys CLK_CAM_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV2>;
+			clock-names = "cam", "camtg", "camsv";
+			iommus = <&iommu M4U_PORT_CAM_IMGO>,
+				 <&iommu M4U_PORT_CAM_SOC0>,
+				 <&iommu M4U_PORT_CAM_SOC1>,
+				 <&iommu M4U_PORT_CAM_SOC2>;
+			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					camsv2_in_ep: endpoint {
+					};
+				};
+			};
 		};
 	};
 

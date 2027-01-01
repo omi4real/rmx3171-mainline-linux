@@ -686,7 +686,7 @@
 	status = "okay";
 
 	/* Rear main AF VCM: FittingPower FP5516 (DW9768-compatible register map) */
-	vcm@c {
+	cam0_vcm: vcm@c {
 		compatible = "dongwoon,dw9768";
 		reg = <0x0c>;
 		vdd-supply = <&mt6358_vldo28_reg>;
@@ -706,14 +706,51 @@
 		avdd-supply = <&reg_cam0_avdd>;
 		dvdd-supply = <&mt6358_vcamd_reg>;
 		reset-gpios = <&pio 109 GPIO_ACTIVE_LOW>;
+		lens-focus = <&cam0_vcm>;
 
 		port {
-			endpoint {
+			ov13b10_out: endpoint {
+				remote-endpoint = <&seninf_in0_ep>;
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <560000000>;
 			};
 		};
 	};
+};
+
+&seninf {
+	status = "okay";
+};
+
+&seninf_in0_ep {
+	remote-endpoint = <&ov13b10_out>;
+	/* MediaTek 4D1C physical lane map (MIPI_RX_CON24 = 0xc9) */
+	clock-lanes = <2>;
+	data-lanes = <1 3 0 4>;
+};
+
+&seninf_out0_ep {
+	remote-endpoint = <&camsv0_in_ep>;
+};
+
+&seninf_out1_ep {
+	remote-endpoint = <&camsv1_in_ep>;
+};
+
+&camsv0 {
+	status = "okay";
+};
+
+&camsv0_in_ep {
+	remote-endpoint = <&seninf_out0_ep>;
+};
+
+&camsv1 {
+	status = "okay";
+};
+
+&camsv1_in_ep {
+	remote-endpoint = <&seninf_out1_ep>;
 };
 
 &i2c4 {

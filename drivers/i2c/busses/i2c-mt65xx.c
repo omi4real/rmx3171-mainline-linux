@@ -1402,6 +1402,7 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	int ret = 0;
 	struct mtk_i2c *i2c;
 	int i, irq, speed_clk;
+	u32 ch_offset;
 
 	i2c = devm_kzalloc_obj(&pdev->dev, *i2c);
 	if (!i2c)
@@ -1410,6 +1411,14 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	i2c->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(i2c->base))
 		return PTR_ERR(i2c->base);
+
+	/*
+	 * On MT6768, i2c2/i2c3/i2c4 expose one register window per master:
+	 * the AP channel sits at +0x100 while base belongs to the arbiter/CCU.
+	 */
+	if (!of_property_read_u32(pdev->dev.of_node, "mediatek,ch-offset",
+				  &ch_offset))
+		i2c->base += ch_offset;
 
 	i2c->pdmabase = devm_platform_get_and_ioremap_resource(pdev, 1, NULL);
 	if (IS_ERR(i2c->pdmabase))

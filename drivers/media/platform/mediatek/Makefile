@@ -5,3 +5,4 @@ obj-y += vcodec/
 obj-y += vpu/
 obj-y += mdp3/
 obj-$(CONFIG_VIDEO_MEDIATEK_MT6768_VCU) += vcu-mt6768/
+obj-y += isp/

@@ -8,6 +8,7 @@
 
 #include <dt-bindings/phy/phy.h>
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -25,6 +26,8 @@ struct mtk_mipi_cdphy_port {
 	struct device *dev;
 	void __iomem *base;
 	struct phy *phy;
+	struct clk_bulk_data *clks;
+	int num_clks;
 	u32 type;
 	u32 mode;
 	u32 num_lanes;
@@ -74,6 +77,11 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 {
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
+	int ret;
+
+	ret = clk_bulk_prepare_enable(port->num_clks, port->clks);
+	if (ret)
+		return ret;
 
 	/*
 	 * The driver currently supports DPHY and CD-PHY phys,
@@ -161,6 +169,8 @@ static int mtk_mipi_phy_power_off(struct phy *phy)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 0);
 
+	clk_bulk_disable_unprepare(port->num_clks, port->clks);
+
 	return 0;
 }
 
@@ -228,6 +238,10 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 	if (IS_ERR(port->base))
 		return PTR_ERR(port->base);
 
+	port->num_clks = devm_clk_bulk_get_all(dev, &port->clks);
+	if (port->num_clks < 0)
+		return port->num_clks;
+
 	ret = of_property_read_u32(dev->of_node, "num-lanes", &port->num_lanes);
 	if (ret) {
 		dev_err(dev, "Failed to read num-lanes property: %i\n", ret);
@@ -276,6 +290,7 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 
 static const struct of_device_id mtk_mipi_cdphy_of_match[] = {
 	{ .compatible = "mediatek,mt8365-csi-rx" },
+	{ .compatible = "mediatek,mt6768-csi-rx" },
 	{ /* sentinel */},
 };
 MODULE_DEVICE_TABLE(of, mtk_mipi_cdphy_of_match);

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config MTK_SENINF30
+	tristate "MediaTek SENINF 3.0 / MT6768 camera sensor interface"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV && OF
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	select V4L2_ASYNC
+	help
+	  This driver supports the MediaTek SENINF MIPI CSI-2 receiver found
+	  on MT8365, MT8183, and MT6768 SoCs.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mtk-seninf.
+
+config MTK_CAMSV
+	tristate "MediaTek CAMSV camera capture engine"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV && OF
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	select V4L2_ASYNC
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  This driver supports the MediaTek CAMSV raw capture DMA engine
+	  found on MT8365, MT8183, and MT6768 SoCs.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mtk-camsv.
