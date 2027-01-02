@@ -208,7 +208,13 @@ void mtk_camsv_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev)
 		     CAMSV_PAK_DP_CLK_EN;
 
 	if (cam_dev->conf->is_isp4) {
-		mtk_camsv_write(cam_dev, ISP4_CAMSV_CLK_EN, clk_en);
+		u32 isp4_clk_en = CAMSV_TG_DP_CLK_EN | CAMSV_DMA_DP_CLK_EN;
+
+		if (mtk_camsv_read(cam_dev, ISP4_CAMSV_MODULE_EN) &
+		    CAMSV_MODULE_EN_PAK_EN)
+			isp4_clk_en |= CAMSV_PAK_DP_CLK_EN;
+
+		mtk_camsv_write(cam_dev, ISP4_CAMSV_CLK_EN, isp4_clk_en);
 		mtk_camsv_write(cam_dev, ISP4_CAMSV_TG_VF_CON,
 				mtk_camsv_read(cam_dev, ISP4_CAMSV_TG_VF_CON) |
 				ISP4_CAMSV_TG_VF_CON_VFDATA_EN);
@@ -437,16 +443,25 @@ static void isp4_camsv_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 	unsigned long flags;
 	int ret;
 
-	switch (fmtinfo->bpp) {
-	case 8:
+	switch (fmtinfo->fmt_sel) {
+	case CAMSV_FMT_SEL_TG1_FMT_RAW_8:
 		fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_8;
 		pak = ISP4_CAMSV_PAK_RAW8;
 		break;
-	case 10:
-		fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10;
-		pak = ISP4_CAMSV_PAK_RAW10;
+	case CAMSV_FMT_SEL_TG1_FMT_RAW_10:
+		if (out_mode == 2) {
+			fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10;
+			module_en = CAMSV_MODULE_EN_PAK_SEL;
+			pak = 0;
+		} else if (out_mode == 0) {
+			fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_8;
+			pak = ISP4_CAMSV_PAK_RAW8;
+		} else {
+			fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10;
+			pak = ISP4_CAMSV_PAK_RAW10;
+		}
 		break;
-	case 12:
+	case CAMSV_FMT_SEL_TG1_FMT_RAW_12:
 		fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_12;
 		pak = ISP4_CAMSV_PAK_RAW12;
 		break;
@@ -456,16 +471,6 @@ static void isp4_camsv_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h,
 		module_en = CAMSV_MODULE_EN_PAK_SEL;
 		stride = ISP4_CAMSV_IMGO_STRIDE_YUV;
 		break;
-	}
-
-	/* Honor out_mode=2 (unpacked 16-bit LE Bayer for libcamera SoftISP) */
-	if (fmtinfo->bpp == 10 && out_mode == 2) {
-		module_en = CAMSV_MODULE_EN_PAK_SEL;
-		pak = 0;
-	} else if (fmtinfo->bpp == 10 && out_mode == 0) {
-		fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_8;
-		module_en = CAMSV_MODULE_EN_PAK_EN;
-		pak = ISP4_CAMSV_PAK_RAW8;
 	}
 
 	if (fmt_sel_override >= 0)

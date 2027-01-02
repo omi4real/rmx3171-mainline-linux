@@ -588,11 +588,14 @@ static const char * const ov13b10_test_pattern_menu[] = {
 #define OV13B10_4_DATA_LANES		4
 #define OV13B10_2_DATA_LANES		2
 
-/* 24 MHz XVCLK PLL override for 560 MHz link / 1120 Mbps/lane */
+/* 24 MHz XVCLK PLL & MIPI settings matching stock pascali_qtech_main_ov13b10 */
 static const struct ov13b10_reg ov13b10_pll_24mhz_regs[] = {
 	{0x0303, 0x01},
-	{0x0305, 0x46},
+	{0x0305, 0x43},
 	{0x0325, 0x50},
+	{0x3822, 0x04},
+	{0x4837, 0x0f},
+	{0x4885, 0x0f},
 };
 
 /*

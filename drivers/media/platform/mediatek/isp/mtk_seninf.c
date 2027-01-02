@@ -137,6 +137,15 @@ MODULE_PARM_DESC(test_model, "route internal SENINF test-model color bars into a
 static int lens_focus = -1;
 module_param(lens_focus, int, 0644);
 MODULE_PARM_DESC(lens_focus, "lens (VCM) position applied while streaming, returned to 0 afterwards (-1 = leave lens alone)");
+static int settle_delay = -1;
+module_param(settle_delay, int, 0644);
+MODULE_PARM_DESC(settle_delay, "CSI2 DATA_SETTLE_PARAMETER override (-1 = auto from link_freq & top_mux clk)");
+static int hs_trail_override = -1;
+module_param(hs_trail_override, int, 0644);
+MODULE_PARM_DESC(hs_trail_override, "CSI2 HS_TRAIL_PARAMETER override (-1 = SoC default)");
+static int ch0_csi_port = -1;
+module_param(ch0_csi_port, int, 0644);
+MODULE_PARM_DESC(ch0_csi_port, "Override channel 0 CSI PHY port (-1 = DT port 0/CSI0, 2 = CSI2/SENINF4)");
 /* MT8183: CAM2 feeds CAMSV1 and CAM3 feeds CAMSV2 (same as MT8365, found on HW). */
 static int cam_mux_out = 2;
 module_param(cam_mux_out, int, 0644);
@@ -169,6 +178,11 @@ struct mtk_seninf_format_info {
  * @source_pad: Source pad connected to the input
  * @lens: Optional ancillary VCM lens subdev linked to the sensor
  * @lens_active: True while the lens subdev is powered on for streaming
+ * @tm_clk_enabled: True while camtm_clk is held by test model on this input
+ * @csi2_override_active: True while ch0_csi_port == CSI_PORT_2 override is active
+ * @orig_seninf_id: Saved SENINF ID while ch0_csi_port override is active
+ * @orig_base: Saved MMIO base while ch0_csi_port override is active
+ * @orig_phy: Saved PHY pointer while ch0_csi_port override is active
  */
 struct mtk_seninf_input {
 	enum mtk_seninf_port pad;
@@ -186,6 +200,11 @@ struct mtk_seninf_input {
 
 	struct v4l2_subdev *lens;
 	bool lens_active;
+	bool tm_clk_enabled;
+	bool csi2_override_active;
+	enum mtk_seninf_id orig_seninf_id;
+	void __iomem *orig_base;
+	struct phy *orig_phy;
 };
 
 /**
@@ -231,6 +250,7 @@ struct mtk_seninf_channel {
  * @phy: PHYs at the SENINF inputs
  * @num_clks: Number of clocks in the clks array
  * @clks: Clocks
+ * @camtm_clk: Optional CLK_TOP_CAMTM_SEL test-model pixel clock
  * @base: Memory mapped I/O base address
  * @media_dev: Media controller device
  * @v4l2_dev: V4L2 device
@@ -247,6 +267,7 @@ struct mtk_seninf {
 	struct phy *phy[5];
 	unsigned int num_clks;
 	struct clk_bulk_data *clks;
+	struct clk *camtm_clk;
 	void __iomem *base;
 
 	struct media_device media_dev;
@@ -634,6 +655,33 @@ static s64 mtk_seninf_get_clk_divider(struct mtk_seninf_input *input,
 	return div > 0 ? min_t(u64, div - 1, 0x3f) : 0;
 }
 
+static u32 mtk_seninf_calc_settle_delay(struct mtk_seninf_input *input,
+					u8 bpp, unsigned int num_data_lanes)
+{
+	s64 link_freq;
+	u64 seninf_rate, settle_ns, cycles;
+
+	if (settle_delay >= 0)
+		return clamp_t(u32, settle_delay, 0, 0xff);
+
+	if (!input->source_pad || input->seninf->num_clks < 2)
+		return SENINF_SETTLE_DELAY;
+
+	link_freq = v4l2_get_link_freq(input->source_pad, bpp,
+				       num_data_lanes * 2);
+	seninf_rate = clk_get_rate(input->seninf->clks[1].clk);
+	if (link_freq <= 0 || !seninf_rate)
+		return SENINF_SETTLE_DELAY;
+
+	/*
+	 * MIPI D-PHY T_HS-SETTLE valid window is [85 ns + 6*UI, 145 ns + 10*UI]
+	 * (1 UI = 1 / (2 * link_freq)). Target midpoint: 115 ns + 8*UI.
+	 */
+	settle_ns = 115ULL + div64_u64(4000000000ULL, (u64)link_freq);
+	cycles = div_u64(settle_ns * seninf_rate, 1000000000ULL);
+	return clamp_t(u32, cycles, 0x10, 0x38);
+}
+
 static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 				       struct v4l2_subdev_state *state)
 {
@@ -686,7 +734,9 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 
 	/* Settle delay */
 	mtk_seninf_input_update(input, SENINF_CSI2_LNRD_TIMING,
-				DATA_SETTLE_PARAMETER, SENINF_SETTLE_DELAY);
+				DATA_SETTLE_PARAMETER,
+				mtk_seninf_calc_settle_delay(input, fmtinfo->bpp,
+							     num_data_lanes));
 
 	/* CSI2 control */
 	val = mtk_seninf_input_read(input, SENINF_CSI2_CTL)
@@ -713,6 +763,8 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	mtk_seninf_input_update(input, SENINF_CSI2_CTL, HSRX_DET_EN, 0);
 	mtk_seninf_input_update(input, SENINF_CSI2_CTL, HS_TRAIL_EN, 1);
 	mtk_seninf_input_update(input, SENINF_CSI2_HS_TRAIL, HS_TRAIL_PARAMETER,
+				hs_trail_override >= 0 ?
+				clamp_t(u32, hs_trail_override, 0, 0xff) :
 				conf->hs_trail);
 
 	/* Set debug port to output packet number */
@@ -855,20 +907,38 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 				    struct mtk_seninf_mux *mux,
 				    struct v4l2_subdev_state *state)
 {
+	struct mtk_seninf *priv = input->seninf;
 	const struct v4l2_mbus_framefmt *format;
 	u32 val, rst_mask;
 
 	format = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SINK);
 
-	/* Sequence from the ChromeOS MT8183 driver (TEST_GEN_PATTERN). */
-	mtk_seninf_input_update(input, SENINF_CTRL, SENINF_SRC_SEL, 1);
-	mtk_seninf_input_update(input, SENINF_CTRL_EXT, SENINF_TESTMDL_IP_EN, 1);
-	mtk_seninf_input_write(input, SENINF_TG1_TM_SIZE,
-			       ((format->height + 0x100) << 16) |
-			       (format->width + 0x100));
-	mtk_seninf_input_write(input, SENINF_TG1_TM_CLK, 0);
-	mtk_seninf_input_write(input, SENINF_TG1_TM_STP, 1);
-	mtk_seninf_input_write(input, SENINF_TG1_TM_CTL, 0x404c1);
+	mutex_lock(&priv->lock);
+	/*
+	 * On MT6768/MT8365 only SENINF1 (priv->base) implements the hardware
+	 * test-model generator (SENINF_TG1_TM_*). Program SENINF1 and route
+	 * SENINF_1 into the active MUX so both CAMSV0 and CAMSV1 work.
+	 */
+	mtk_seninf_update(priv, SENINF_CTRL, SENINF_EN, 1);
+	mtk_seninf_update(priv, SENINF_CTRL, PAD2CAM_DATA_SEL,
+			  SENINF_PAD_10BIT);
+	mtk_seninf_update(priv, SENINF_CTRL, SENINF_SRC_SEL, 1);
+	mtk_seninf_update(priv, SENINF_CTRL_EXT, SENINF_TESTMDL_IP_EN, 1);
+	mtk_seninf_write(priv, SENINF_TG1_TM_SIZE,
+			 FIELD_PREP(SENINF_TG1_TM_SIZE_TM_LINE,
+				    format->height + 8) |
+			 FIELD_PREP(SENINF_TG1_TM_SIZE_TM_PXL,
+				    format->width));
+	mtk_seninf_write(priv, SENINF_TG1_TM_CLK, TEST_MODEL_CLK_DIVIDED_CNT);
+	mtk_seninf_write(priv, SENINF_TG1_TM_STP, TIME_STAMP_DIVIDER);
+	mtk_seninf_write(priv, SENINF_TG1_TM_CTL,
+			 SENINF_TG1_TM_CTL_TM_EN |
+			 FIELD_PREP(SENINF_TG1_TM_CTL_TM_PAT, 0xc) |
+			 FIELD_PREP(SENINF_TG1_TM_CTL_TM_VSYNC, 4) |
+			 FIELD_PREP(SENINF_TG1_TM_CTL_TM_DUMMYPXL, 0x28));
+
+	mtk_seninf_top_mux_setup(priv, SENINF_1, mux);
+	mutex_unlock(&priv->lock);
 
 	mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, SENINF_SRC_SEL, 1);
 	mtk_seninf_mux_update(mux, SENINF_MUX_CTRL_EXT, SENINF_SRC_SEL_EXT,
@@ -880,8 +950,8 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 	mtk_seninf_mux_write(mux, SENINF_MUX_CTRL, val | rst_mask);
 	mtk_seninf_mux_write(mux, SENINF_MUX_CTRL, val & ~rst_mask);
 
-	dev_dbg(input->seninf->dev, "test pattern %ux%u on input %u mux %u\n",
-		 format->width, format->height, input->pad, mux->mux_id);
+	dev_dbg(priv->dev, "test pattern %ux%u on input %u mux %u\n",
+		format->width, format->height, input->pad, mux->mux_id);
 }
 
 /*
@@ -952,6 +1022,17 @@ static void mtk_seninf_lens_set(struct mtk_seninf_input *input, bool on)
 	}
 }
 
+static void mtk_seninf_restore_csi2_override(struct mtk_seninf_input *input)
+{
+	if (!input->csi2_override_active)
+		return;
+
+	input->seninf_id = input->orig_seninf_id;
+	input->base = input->orig_base;
+	input->phy = input->orig_phy;
+	input->csi2_override_active = false;
+}
+
 static int mtk_seninf_start(struct mtk_seninf *priv,
 			    struct v4l2_subdev_state *state,
 			    struct mtk_seninf_input *input,
@@ -971,9 +1052,33 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 		mutex_unlock(&priv->lock);
 	}
 
+	if (input->pad == CSI_PORT_0 && ch0_csi_port == CSI_PORT_2 &&
+	    priv->phy[CSI_PORT_2]) {
+		input->orig_seninf_id = input->seninf_id;
+		input->orig_base = input->base;
+		input->orig_phy = input->phy;
+		input->seninf_id = priv->conf->port_to_seninf_id[CSI_PORT_2];
+		input->base = priv->base + 0x1000 * input->seninf_id;
+		input->phy = priv->phy[CSI_PORT_2];
+		input->csi2_override_active = true;
+
+		mutex_lock(&priv->lock);
+		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
+				  DPHY_MODE, 0 /* 4D1C */);
+		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
+				  CK_SEL_1, input->bus.clock_lane);
+		if (priv->conf->set_ck_sel_2)
+			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
+					  CK_SEL_2, 2);
+		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
+				  PHY_SENINF_LANE_MUX_CSI2_EN, 1);
+		mutex_unlock(&priv->lock);
+	}
+
 	ret = phy_power_on(input->phy);
 	if (ret) {
 		dev_err(priv->dev, "failed to power on PHY: %d\n", ret);
+		mtk_seninf_restore_csi2_override(input);
 		return ret;
 	}
 
@@ -987,8 +1092,19 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 	mtk_seninf_top_mux_setup(priv, input->seninf_id, mux);
 	mutex_unlock(&priv->lock);
 
-	if (test_model || test_pattern)
+	if (test_model || test_pattern) {
+		ret = clk_prepare_enable(priv->camtm_clk);
+		if (ret) {
+			dev_err(priv->dev, "failed to enable camtm clk: %d\n",
+				ret);
+			mtk_seninf_lens_set(input, false);
+			phy_power_off(input->phy);
+			mtk_seninf_restore_csi2_override(input);
+			return ret;
+		}
+		input->tm_clk_enabled = true;
 		mtk_seninf_test_pattern(input, mux, state);
+	}
 
 	return 0;
 }
@@ -997,6 +1113,14 @@ static void mtk_seninf_stop(struct mtk_seninf_input *input,
 			    struct mtk_seninf_mux *mux)
 {
 	unsigned int val;
+
+	if (input->tm_clk_enabled) {
+		mutex_lock(&input->seninf->lock);
+		mtk_seninf_write(input->seninf, SENINF_TG1_TM_CTL, 0);
+		mutex_unlock(&input->seninf->lock);
+		clk_disable_unprepare(input->seninf->camtm_clk);
+		input->tm_clk_enabled = false;
+	}
 
 	/* Disable CSI2(2.5G) first */
 	val = mtk_seninf_input_read(input, SENINF_CSI2_CTL);
@@ -1013,6 +1137,7 @@ static void mtk_seninf_stop(struct mtk_seninf_input *input,
 	mtk_seninf_lens_set(input, false);
 
 	phy_power_off(input->phy);
+	mtk_seninf_restore_csi2_override(input);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1386,7 +1511,6 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 	struct mtk_seninf_async_subdev *asd =
 		container_of(asc, struct mtk_seninf_async_subdev, asc);
 	struct mtk_seninf_channel *ch;
-	struct device_link *link;
 	unsigned int ch_idx;
 	int ret;
 
@@ -1402,15 +1526,6 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 		    !priv->channels[ch_idx].registered)
 			return -EINVAL;
 		ch = &priv->channels[ch_idx];
-
-		link = device_link_add(priv->dev, sd->dev,
-				       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
-		if (!link) {
-			dev_err(priv->dev,
-				"Failed to create device link from source %s\n",
-				sd->name);
-			return -EINVAL;
-		}
 
 		src_pad = media_entity_get_fwnode_pad(&sd->entity,
 						      asc->match.fwnode,
@@ -1429,6 +1544,8 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 		input->source_pad = &sd->entity.pads[src_pad];
 		input->source_sd = sd;
 	} else {
+		struct device_link *link;
+
 		ch_idx = asd->port - priv->conf->nb_inputs;
 		if (ch_idx >= priv->conf->nb_outputs ||
 		    !priv->channels[ch_idx].registered)
@@ -1747,6 +1864,16 @@ static int seninf_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get seninf clocks\n");
 
+	priv->camtm_clk = devm_clk_get_optional(dev, "camtm");
+	if (IS_ERR(priv->camtm_clk))
+		return dev_err_probe(dev, PTR_ERR(priv->camtm_clk),
+				     "Failed to get camtm clock\n");
+
+	priv->phy[CSI_PORT_2] = devm_phy_optional_get(dev, "csi2");
+	if (IS_ERR(priv->phy[CSI_PORT_2]))
+		return dev_err_probe(dev, PTR_ERR(priv->phy[CSI_PORT_2]),
+				     "Failed to get csi2 phy\n");
+
 	for (i = 0; i < priv->conf->nb_muxes; ++i) {
 		struct mtk_seninf_mux *mux = &priv->muxes[i];
 
@@ -1812,6 +1939,7 @@ static const struct mtk_seninf_conf seninf_6768_conf = {
 	.nb_muxes = 4,
 	.nb_outputs = 4,
 	.two_pixel_mode = true,
+	.set_ck_sel_2 = true,
 	.init_top_ctrl = true,
 	.csi2_spare0_hq = false,
 	.hs_trail = 0x1b,
