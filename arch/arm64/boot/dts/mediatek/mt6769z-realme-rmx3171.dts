@@ -1156,7 +1156,7 @@
 	cam0_pins: cam0-pins {
 		pins-mclk {
 			pinmux = <PINMUX_GPIO108__FUNC_CMMCLK2>;
-			drive-strength = <2>;
+			drive-strength = <4>;
 		};
 
 		pins-rst {
@@ -1168,7 +1168,7 @@
 	cam1_pins: cam1-pins {
 		pins-mclk {
 			pinmux = <PINMUX_GPIO100__FUNC_CMMCLK1>;
-			drive-strength = <2>;
+			drive-strength = <4>;
 		};
 
 		pins-ctrl {

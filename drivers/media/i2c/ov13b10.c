@@ -66,6 +66,7 @@
 #define OV13B10_DGTL_GAIN_H_MASK	0x3
 
 /* Test Pattern Control */
+#define OV13B10_REG_ISP_CTRL00		0x5000
 #define OV13B10_REG_TEST_PATTERN	0x5080
 #define OV13B10_TEST_PATTERN_ENABLE	BIT(7)
 #define OV13B10_TEST_PATTERN_MASK	0xf3
@@ -929,10 +930,22 @@ static int ov13b10_enable_test_pattern(struct ov13b10 *ov13b, u32 pattern)
 		return ret;
 
 	if (pattern) {
+		ret = ov13b10_write_reg(ov13b, OV13B10_REG_ISP_CTRL00,
+					OV13B10_REG_VALUE_08BIT, 0x81);
+		if (ret)
+			return ret;
+
 		val &= OV13B10_TEST_PATTERN_MASK;
 		val |= ((pattern - 1) << OV13B10_TEST_PATTERN_BAR_SHIFT) |
 		     OV13B10_TEST_PATTERN_ENABLE;
 	} else {
+		ret = ov13b10_write_reg(ov13b, OV13B10_REG_ISP_CTRL00,
+					OV13B10_REG_VALUE_08BIT,
+					ov13b->cur_mode->width <= 2104 ?
+					0xfd : 0xff);
+		if (ret)
+			return ret;
+
 		val &= ~OV13B10_TEST_PATTERN_ENABLE;
 	}
 
@@ -1318,23 +1331,29 @@ static int ov13b10_power_on(struct device *dev)
 static void ov13b10_log_stream_state(struct ov13b10 *ov13b)
 {
 	u32 r0100 = 0, r0303 = 0, r0305 = 0, r0325 = 0;
-	u32 r4800 = 0, r4837 = 0, r4885 = 0, cnt1 = 0, cnt2 = 0;
+	u32 r380e = 0, r3500 = 0, r4800 = 0, r4837 = 0, r4885 = 0;
+	u32 r5000 = 0, r5080 = 0, temp = 0;
 
 	msleep(20);
 	ov13b10_read_reg(ov13b, 0x0100, OV13B10_REG_VALUE_08BIT, &r0100);
 	ov13b10_read_reg(ov13b, 0x0303, OV13B10_REG_VALUE_08BIT, &r0303);
 	ov13b10_read_reg(ov13b, 0x0305, OV13B10_REG_VALUE_08BIT, &r0305);
 	ov13b10_read_reg(ov13b, 0x0325, OV13B10_REG_VALUE_08BIT, &r0325);
+	ov13b10_read_reg(ov13b, 0x380e, OV13B10_REG_VALUE_16BIT, &r380e);
+	ov13b10_read_reg(ov13b, 0x3500, OV13B10_REG_VALUE_24BIT, &r3500);
 	ov13b10_read_reg(ov13b, 0x4800, OV13B10_REG_VALUE_08BIT, &r4800);
 	ov13b10_read_reg(ov13b, 0x4837, OV13B10_REG_VALUE_08BIT, &r4837);
 	ov13b10_read_reg(ov13b, 0x4885, OV13B10_REG_VALUE_08BIT, &r4885);
-	ov13b10_read_reg(ov13b, 0x486e, OV13B10_REG_VALUE_16BIT, &cnt1);
-	msleep(35);
-	ov13b10_read_reg(ov13b, 0x486e, OV13B10_REG_VALUE_16BIT, &cnt2);
+	ov13b10_read_reg(ov13b, 0x5000, OV13B10_REG_VALUE_08BIT, &r5000);
+	ov13b10_read_reg(ov13b, 0x5080, OV13B10_REG_VALUE_08BIT, &r5080);
+	ov13b10_write_reg(ov13b, 0x4d12, OV13B10_REG_VALUE_08BIT, 0x01);
+	usleep_range(2000, 3000);
+	ov13b10_read_reg(ov13b, 0x4d13, OV13B10_REG_VALUE_08BIT, &temp);
 
 	dev_info(ov13b->dev,
-		 "stream on: mode=%02x pll=%02x/%02x/%02x 4800=%02x 4837=%02x 4885=%02x cnt=%04x->%04x\n",
-		 r0100, r0303, r0305, r0325, r4800, r4837, r4885, cnt1, cnt2);
+		 "stream on: mode=%02x pll=%02x/%02x/%02x vts=%04x exp=%06x 4800=%02x 4837=%02x 4885=%02x 5000=%02x 5080=%02x temp=%02x\n",
+		 r0100, r0303, r0305, r0325, r380e, r3500,
+		 r4800, r4837, r4885, r5000, r5080, temp);
 }
 
 static int ov13b10_start_streaming(struct ov13b10 *ov13b)

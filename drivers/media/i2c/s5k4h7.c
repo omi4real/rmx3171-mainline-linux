@@ -584,6 +584,37 @@ static int s5k4h7_get_selection(struct v4l2_subdev *sd,
 	}
 }
 
+static void s5k4h7_log_stream_state(struct s5k4h7 *s5k4h7)
+{
+	u64 mode = 0, cnt1 = 0, cnt2 = 0, lanes = 0;
+	u64 r0305 = 0, r0306 = 0, r0307 = 0, r030b = 0;
+	u64 r030d = 0, r030e = 0, r030f = 0;
+	u64 r0820 = 0, r0821 = 0, r0822 = 0, r0823 = 0;
+
+	msleep(20);
+	cci_read(s5k4h7->regmap, S5K4H7_REG_MODE_SELECT, &mode, NULL);
+	cci_read(s5k4h7->regmap, S5K4H7_REG_FRAME_CNT, &cnt1, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0305), &r0305, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0306), &r0306, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0307), &r0307, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x030b), &r030b, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x030d), &r030d, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x030e), &r030e, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x030f), &r030f, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0114), &lanes, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0820), &r0820, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0821), &r0821, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0822), &r0822, NULL);
+	cci_read(s5k4h7->regmap, CCI_REG8(0x0823), &r0823, NULL);
+	msleep(50);
+	cci_read(s5k4h7->regmap, S5K4H7_REG_FRAME_CNT, &cnt2, NULL);
+
+	dev_info(s5k4h7->dev,
+		 "stream on: mode=%02llx frame_cnt=%02llx->%02llx pll=%02llx/%02llx/%02llx/%02llx/%02llx/%02llx/%02llx lanes=%02llx mipi=%02llx%02llx%02llx%02llx\n",
+		 mode, cnt1, cnt2, r0305, r0306, r0307, r030b,
+		 r030d, r030e, r030f, lanes, r0820, r0821, r0822, r0823);
+}
+
 static int s5k4h7_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -616,6 +647,7 @@ static int s5k4h7_enable_streams(struct v4l2_subdev *sd,
 		goto err_pm_put;
 
 	usleep_range(10000, 12000);
+	s5k4h7_log_stream_state(s5k4h7);
 
 	return 0;
 

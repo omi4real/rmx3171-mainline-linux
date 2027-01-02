@@ -2909,10 +2909,7 @@
 				 <&camsys CLK_CAMSV2>;
 			clock-names = "cam", "camtg", "camsv0", "camsv1", "camsv2";
 			mediatek,larb = <&larb3>;
-			iommus = <&iommu M4U_PORT_CAM_IMGO>,
-				 <&iommu M4U_PORT_CAM_SOC0>,
-				 <&iommu M4U_PORT_CAM_SOC1>,
-				 <&iommu M4U_PORT_CAM_SOC2>;
+			iommus = <&iommu M4U_PORT_CAM_SOC0>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
 			status = "disabled";
 
@@ -2939,10 +2936,7 @@
 				 <&camsys CLK_CAMSV2>;
 			clock-names = "cam", "camtg", "camsv0", "camsv1", "camsv2";
 			mediatek,larb = <&larb3>;
-			iommus = <&iommu M4U_PORT_CAM_IMGO>,
-				 <&iommu M4U_PORT_CAM_SOC0>,
-				 <&iommu M4U_PORT_CAM_SOC1>,
-				 <&iommu M4U_PORT_CAM_SOC2>;
+			iommus = <&iommu M4U_PORT_CAM_SOC1>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
 			status = "disabled";
 
@@ -2969,10 +2963,7 @@
 				 <&camsys CLK_CAMSV2>;
 			clock-names = "cam", "camtg", "camsv0", "camsv1", "camsv2";
 			mediatek,larb = <&larb3>;
-			iommus = <&iommu M4U_PORT_CAM_IMGO>,
-				 <&iommu M4U_PORT_CAM_SOC0>,
-				 <&iommu M4U_PORT_CAM_SOC1>,
-				 <&iommu M4U_PORT_CAM_SOC2>;
+			iommus = <&iommu M4U_PORT_CAM_SOC2>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
 			status = "disabled";
 
