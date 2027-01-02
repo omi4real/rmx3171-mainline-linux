@@ -64,6 +64,9 @@
 #define S5K4H7_PIXEL_ARRAY_WIDTH	3264U
 #define S5K4H7_PIXEL_ARRAY_HEIGHT	2448U
 
+/* Test pattern */
+#define S5K4H7_REG_TEST_PATTERN		CCI_REG8(0x0601)
+
 /* Bulk supply indices (order matches stock power-up sequence) */
 enum {
 	S5K4H7_SUPPLY_AVDD = 0,
@@ -80,6 +83,14 @@ static const char * const s5k4h7_supply_names[S5K4H7_NUM_SUPPLIES] = {
 
 static const s64 s5k4h7_link_freq_menu[] = {
 	S5K4H7_LINK_FREQ_366MHZ,
+};
+
+static const char * const s5k4h7_test_pattern_menu[] = {
+	"Disabled",
+	"Solid Color",
+	"Color Bar",
+	"Fade to Grey Color Bar",
+	"PN9",
 };
 
 struct s5k4h7_reg_list {
@@ -345,6 +356,10 @@ static int s5k4h7_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(s5k4h7->regmap, S5K4H7_REG_VTS,
 				mode->height + ctrl->val, NULL);
 		break;
+	case V4L2_CID_TEST_PATTERN:
+		ret = cci_write(s5k4h7->regmap, S5K4H7_REG_TEST_PATTERN,
+				ctrl->val, NULL);
+		break;
 	case V4L2_CID_HBLANK:
 	case V4L2_CID_LINK_FREQ:
 	case V4L2_CID_PIXEL_RATE:
@@ -372,7 +387,7 @@ static int s5k4h7_init_controls(struct s5k4h7 *s5k4h7)
 	s64 hblank, vblank, exposure_max;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(hdlr, 8);
+	ret = v4l2_ctrl_handler_init(hdlr, 9);
 	if (ret)
 		return ret;
 
@@ -414,6 +429,11 @@ static int s5k4h7_init_controls(struct s5k4h7 *s5k4h7)
 	v4l2_ctrl_new_std(hdlr, &s5k4h7_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  S5K4H7_AGAIN_MIN, S5K4H7_AGAIN_MAX,
 			  S5K4H7_AGAIN_STEP, S5K4H7_AGAIN_DEFAULT);
+
+	v4l2_ctrl_new_std_menu_items(hdlr, &s5k4h7_ctrl_ops,
+				     V4L2_CID_TEST_PATTERN,
+				     ARRAY_SIZE(s5k4h7_test_pattern_menu) - 1,
+				     0, 0, s5k4h7_test_pattern_menu);
 
 	if (hdlr->error) {
 		ret = hdlr->error;

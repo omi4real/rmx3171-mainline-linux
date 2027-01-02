@@ -9,18 +9,25 @@
 #include <dt-bindings/phy/phy.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 
 #include "phy-mtk-io.h"
 #include "phy-mtk-mipi-csi-0-5-rx-reg.h"
 
 #define CSIXB_OFFSET		0x1000
+
+struct mtk_mipi_csi_conf {
+	bool set_csi_en;
+};
 
 struct mtk_mipi_cdphy_port {
 	struct device *dev;
@@ -31,6 +38,10 @@ struct mtk_mipi_cdphy_port {
 	u32 type;
 	u32 mode;
 	u32 num_lanes;
+	const struct mtk_mipi_csi_conf *conf;
+	struct mutex lock;
+	struct dentry *dbg;
+	bool powered;
 };
 
 enum PHY_TYPE {
@@ -77,11 +88,22 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 {
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
+	u32 ana00_a, ana00_b;
 	int ret;
 
+	mutex_lock(&port->lock);
+
 	ret = clk_bulk_prepare_enable(port->num_clks, port->clks);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&port->lock);
 		return ret;
+	}
+
+	if (port->conf && port->conf->set_csi_en) {
+		mtk_phy_set_bits(base + MIPI_RX_WRAPPER80_CSIXA, CSR_CSI_EN);
+		mtk_phy_set_bits(base + CSIXB_OFFSET + MIPI_RX_WRAPPER80_CSIXA,
+				 CSR_CSI_EN);
+	}
 
 	/*
 	 * The driver currently supports DPHY and CD-PHY phys,
@@ -141,7 +163,8 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 		mtk_phy_csi_dphy_ana_eq_tune(base);
 
 	/* End ANA EQ tuning */
-	mtk_phy_set_bits(base + MIPI_RX_ANA40_CSIXA, 0x90);
+	if (port->type == CDPHY)
+		mtk_phy_set_bits(base + MIPI_RX_ANA40_CSIXA, 0x90);
 
 	mtk_phy_update_field(base + MIPI_RX_ANA24_CSIXA, RG_CSIXA_RESERVE, 0x40);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA24_CSIXA, RG_CSIXA_RESERVE, 0x40);
@@ -154,6 +177,19 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
 
+	ana00_a = readl(base + MIPI_RX_ANA00_CSIXA);
+	ana00_b = readl(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA);
+	if ((ana00_a & (RG_CSIXA_BG_CORE_EN | RG_CSIXA_BG_LPF_EN)) !=
+	    (RG_CSIXA_BG_CORE_EN | RG_CSIXA_BG_LPF_EN) ||
+	    (ana00_b & (RG_CSIXA_BG_CORE_EN | RG_CSIXA_BG_LPF_EN)) !=
+	    (RG_CSIXA_BG_CORE_EN | RG_CSIXA_BG_LPF_EN))
+		dev_warn(port->dev,
+			 "bandgap enable readback mismatch: ana00_a=0x%08x ana00_b=0x%08x\n",
+			 ana00_a, ana00_b);
+
+	port->powered = true;
+	mutex_unlock(&port->lock);
+
 	return 0;
 }
 
@@ -162,6 +198,8 @@ static int mtk_mipi_phy_power_off(struct phy *phy)
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
 
+	mutex_lock(&port->lock);
+
 	/* Disable MIPI BG. */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 0);
@@ -169,7 +207,15 @@ static int mtk_mipi_phy_power_off(struct phy *phy)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 0);
 
+	if (port->conf && port->conf->set_csi_en) {
+		mtk_phy_clear_bits(base + MIPI_RX_WRAPPER80_CSIXA, CSR_CSI_EN);
+		mtk_phy_clear_bits(base + CSIXB_OFFSET + MIPI_RX_WRAPPER80_CSIXA,
+				   CSR_CSI_EN);
+	}
+
 	clk_bulk_disable_unprepare(port->num_clks, port->clks);
+	port->powered = false;
+	mutex_unlock(&port->lock);
 
 	return 0;
 }
@@ -217,6 +263,42 @@ static const struct phy_ops mtk_cdphy_ops = {
 	.owner		= THIS_MODULE,
 };
 
+static int mtk_mipi_phy_regs_show(struct seq_file *m, void *unused)
+{
+	struct mtk_mipi_cdphy_port *port = m->private;
+	void __iomem *base = port->base;
+	unsigned int i;
+
+	mutex_lock(&port->lock);
+	if (!port->powered) {
+		seq_puts(m, "not powered (only readable while streaming)\n");
+		mutex_unlock(&port->lock);
+		return 0;
+	}
+
+	for (i = 0; i < 2; i++) {
+		void __iomem *b = base + i * CSIXB_OFFSET;
+
+		seq_printf(m, "csi_%c:\n", i ? 'b' : 'a');
+		seq_printf(m, "  ANA00     = 0x%08x\n", readl(b + MIPI_RX_ANA00_CSIXA));
+		seq_printf(m, "  ANA18     = 0x%08x\n", readl(b + MIPI_RX_ANA18_CSIXA));
+		seq_printf(m, "  ANA1C     = 0x%08x\n", readl(b + MIPI_RX_ANA1C_CSIXA));
+		if (port->type == CDPHY)
+			seq_printf(m, "  ANA20     = 0x%08x\n",
+				   readl(b + MIPI_RX_ANA20_CSI0A));
+		seq_printf(m, "  ANA24     = 0x%08x\n", readl(b + MIPI_RX_ANA24_CSIXA));
+		if (port->type == CDPHY)
+			seq_printf(m, "  ANA40     = 0x%08x\n",
+				   readl(b + MIPI_RX_ANA40_CSIXA));
+		seq_printf(m, "  WRAPPER80 = 0x%08x\n", readl(b + MIPI_RX_WRAPPER80_CSIXA));
+		seq_printf(m, "  ANAA8     = 0x%08x\n", readl(b + MIPI_RX_ANAA8_CSIXA));
+	}
+
+	mutex_unlock(&port->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mtk_mipi_phy_regs);
+
 static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -233,6 +315,8 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, port);
 
 	port->dev = dev;
+	port->conf = device_get_match_data(dev);
+	mutex_init(&port->lock);
 
 	port->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(port->base))
@@ -285,18 +369,38 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 		return PTR_ERR(phy_provider);
 	}
 
+	port->dbg = debugfs_create_dir(dev_name(dev), NULL);
+	debugfs_create_file("regs", 0400, port->dbg, port,
+			    &mtk_mipi_phy_regs_fops);
+
 	return 0;
 }
 
+static void mtk_mipi_cdphy_remove(struct platform_device *pdev)
+{
+	struct mtk_mipi_cdphy_port *port = dev_get_drvdata(&pdev->dev);
+
+	debugfs_remove_recursive(port->dbg);
+}
+
+static const struct mtk_mipi_csi_conf mt8365_csi_conf = {
+	.set_csi_en = false,
+};
+
+static const struct mtk_mipi_csi_conf mt6768_csi_conf = {
+	.set_csi_en = true,
+};
+
 static const struct of_device_id mtk_mipi_cdphy_of_match[] = {
-	{ .compatible = "mediatek,mt8365-csi-rx" },
-	{ .compatible = "mediatek,mt6768-csi-rx" },
+	{ .compatible = "mediatek,mt8365-csi-rx", .data = &mt8365_csi_conf },
+	{ .compatible = "mediatek,mt6768-csi-rx", .data = &mt6768_csi_conf },
 	{ /* sentinel */},
 };
 MODULE_DEVICE_TABLE(of, mtk_mipi_cdphy_of_match);
 
 static struct platform_driver mipi_cdphy_pdrv = {
 	.probe = mtk_mipi_cdphy_probe,
+	.remove = mtk_mipi_cdphy_remove,
 	.driver	= {
 		.name	= "mtk-mipi-csi-0-5",
 		.of_match_table = mtk_mipi_cdphy_of_match,

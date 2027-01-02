@@ -1468,7 +1468,7 @@ static int ov13b10_init_controls(struct ov13b10 *ov13b)
 	int ret;
 
 	ctrl_hdlr = &ov13b->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 10);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 12);
 	if (ret)
 		return ret;
 

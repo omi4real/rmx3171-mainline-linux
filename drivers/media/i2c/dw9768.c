@@ -4,6 +4,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-async.h>
@@ -103,6 +104,9 @@ struct dw9768 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *focus;
 	struct v4l2_subdev sd;
+	struct mutex lock;
+	unsigned int open_cnt;
+	bool powered;
 
 	u32 aac_mode;
 	u32 aac_timing;
@@ -356,11 +360,30 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct dw9768 *dw9768 = container_of(ctrl->handler,
 					     struct dw9768, ctrls);
+	struct device *dev = dw9768->sd.dev;
+	int ret = 0;
 
-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
-		return dw9768_set_dac(dw9768, ctrl->val);
+	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
+		return 0;
 
-	return 0;
+	mutex_lock(&dw9768->lock);
+	if (ctrl->val > 0) {
+		if (!dw9768->powered) {
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0)
+				goto out_unlock;
+			dw9768->powered = true;
+		}
+		ret = dw9768_set_dac(dw9768, ctrl->val);
+	} else if (dw9768->powered) {
+		ret = dw9768_set_dac(dw9768, 0);
+		dw9768->powered = false;
+		pm_runtime_put_sync_suspend(dev);
+	}
+
+out_unlock:
+	mutex_unlock(&dw9768->lock);
+	return ret;
 }
 
 static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
@@ -369,12 +392,26 @@ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
 
 static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	return pm_runtime_resume_and_get(sd->dev);
+	struct dw9768 *dw9768 = sd_to_dw9768(sd);
+
+	mutex_lock(&dw9768->lock);
+	dw9768->open_cnt++;
+	mutex_unlock(&dw9768->lock);
+
+	return 0;
 }
 
 static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	pm_runtime_put_sync_suspend(sd->dev);
+	struct dw9768 *dw9768 = sd_to_dw9768(sd);
+
+	mutex_lock(&dw9768->lock);
+	if (dw9768->open_cnt > 0 && --dw9768->open_cnt == 0 &&
+	    dw9768->powered) {
+		dw9768->powered = false;
+		pm_runtime_put_sync_suspend(sd->dev);
+	}
+	mutex_unlock(&dw9768->lock);
 
 	return 0;
 }
@@ -419,6 +456,7 @@ static int dw9768_probe(struct i2c_client *client)
 
 	/* Initialize subdev */
 	v4l2_i2c_subdev_init(&dw9768->sd, client, &dw9768_ops);
+	mutex_init(&dw9768->lock);
 
 	dw9768->aac_mode = DW9768_AAC_MODE_DEFAULT;
 	dw9768->aac_timing = DW9768_AAC_TIME_DEFAULT;
@@ -519,6 +557,12 @@ static void dw9768_remove(struct i2c_client *client)
 	v4l2_async_unregister_subdev(&dw9768->sd);
 	v4l2_ctrl_handler_free(&dw9768->ctrls);
 	media_entity_cleanup(&dw9768->sd.entity);
+	mutex_lock(&dw9768->lock);
+	if (dw9768->powered) {
+		dw9768->powered = false;
+		pm_runtime_put_sync_suspend(dev);
+	}
+	mutex_unlock(&dw9768->lock);
 	pm_runtime_disable(dev);
 	if (!pm_runtime_status_suspended(dev)) {
 		dw9768_runtime_suspend(dev);

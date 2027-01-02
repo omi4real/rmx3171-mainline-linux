@@ -131,6 +131,9 @@ MODULE_PARM_DESC(lane_mux_override, "raw MIPI_RX_CON24 LN0..3 mux byte (bits 31:
 static bool test_pattern;
 module_param(test_pattern, bool, 0644);
 MODULE_PARM_DESC(test_pattern, "feed the seninf test-pattern generator instead of the sensor (sensor still streams)");
+static int test_model;
+module_param(test_model, int, 0644);
+MODULE_PARM_DESC(test_model, "route internal SENINF test-model color bars into active MUX instead of CSI-2 RX (0 = off, 1 = on)");
 static int lens_focus = -1;
 module_param(lens_focus, int, 0644);
 MODULE_PARM_DESC(lens_focus, "lens (VCM) position applied while streaming, returned to 0 afterwards (-1 = leave lens alone)");
@@ -726,6 +729,7 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	mtk_seninf_input_write(input, SENINF_CSI2_INT_EN, 0xffffffff);
 	mtk_seninf_input_write(input, SENINF_CSI2_INT_STATUS, 0xffffffff);
 	mtk_seninf_input_write(input, SENINF_CSI2_INT_EN_EXT, 0x1f);
+	mtk_seninf_input_write(input, SENINF_CSI2_INT_STATUS_EXT, 0x1f);
 
 	/* Reset the CSI2 to commit changes */
 	mtk_seninf_input_update(input, SENINF_CTRL, CSI2_SW_RST, 1);
@@ -852,6 +856,7 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 				    struct v4l2_subdev_state *state)
 {
 	const struct v4l2_mbus_framefmt *format;
+	u32 val, rst_mask;
 
 	format = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SINK);
 
@@ -868,6 +873,13 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 	mtk_seninf_mux_update(mux, SENINF_MUX_CTRL, SENINF_SRC_SEL, 1);
 	mtk_seninf_mux_update(mux, SENINF_MUX_CTRL_EXT, SENINF_SRC_SEL_EXT,
 			      SENINF_TEST_MODEL);
+
+	val = mtk_seninf_mux_read(mux, SENINF_MUX_CTRL);
+	rst_mask = SENINF_MUX_CTRL_SENINF_IRQ_SW_RST |
+		   SENINF_MUX_CTRL_SENINF_MUX_SW_RST;
+	mtk_seninf_mux_write(mux, SENINF_MUX_CTRL, val | rst_mask);
+	mtk_seninf_mux_write(mux, SENINF_MUX_CTRL, val & ~rst_mask);
+
 	dev_dbg(input->seninf->dev, "test pattern %ux%u on input %u mux %u\n",
 		 format->width, format->height, input->pad, mux->mux_id);
 }
@@ -935,7 +947,7 @@ static void mtk_seninf_lens_set(struct mtk_seninf_input *input, bool on)
 	}
 
 	if (!on) {
-		pm_runtime_put(input->lens->dev);
+		pm_runtime_put_sync_suspend(input->lens->dev);
 		input->lens_active = false;
 	}
 }
@@ -952,6 +964,7 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 
 		mutex_lock(&priv->lock);
 		val = mtk_seninf_read(priv, SENINF_TOP_CTRL);
+		val &= ~SENINF_TOP_CTRL_MUX_LP_MODE;
 		val |= SENINF_TOP_CTRL_SENINF_PCLK_EN |
 		       SENINF_TOP_CTRL_SENINF2_PCLK_EN;
 		mtk_seninf_write(priv, SENINF_TOP_CTRL, val);
@@ -974,7 +987,7 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 	mtk_seninf_top_mux_setup(priv, input->seninf_id, mux);
 	mutex_unlock(&priv->lock);
 
-	if (test_pattern)
+	if (test_model || test_pattern)
 		mtk_seninf_test_pattern(input, mux, state);
 
 	return 0;
@@ -1567,42 +1580,100 @@ err_clean_media:
 	return ret;
 }
 
-static void seninf_dump_range(struct seq_file *m, struct mtk_seninf *priv,
-			      const char *name, u32 start, u32 end)
-{
-	u32 off;
-
-	seq_printf(m, "%s:", name);
-	for (off = start; off < end; off += 4)
-		seq_printf(m, "%s%08x", (off - start) % 32 ? " " : "\n  ",
-			   readl(priv->base + off));
-	seq_puts(m, "\n");
-}
-
-/* Register snapshot of the inputs/muxes used on krane (only while powered). */
 static int seninf_regs_show(struct seq_file *m, void *unused)
 {
 	struct mtk_seninf *priv = m->private;
-	char name[48];
 	unsigned int i;
 
 	if (!pm_runtime_get_if_in_use(priv->dev)) {
 		seq_puts(m, "not powered (only readable while streaming)\n");
 		return 0;
 	}
-	seninf_dump_range(m, priv, "top 0x000", 0x0, 0x30);
-	for (i = 0; i < 3; i++) {	/* SENINF1, SENINF2, SENINF3 blocks */
-		snprintf(name, sizeof(name), "seninf%u ctrl 0x%x", i + 1, 0x1000 * i + 0x200);
-		seninf_dump_range(m, priv, name, 0x1000 * i + 0x200, 0x1000 * i + 0x220);
-		snprintf(name, sizeof(name), "seninf%u tg 0x%x", i + 1, 0x1000 * i + 0x600);
-		seninf_dump_range(m, priv, name, 0x1000 * i + 0x600, 0x1000 * i + 0x620);
-		snprintf(name, sizeof(name), "seninf%u rx 0x%x", i + 1, 0x1000 * i + 0x800);
-		seninf_dump_range(m, priv, name, 0x1000 * i + 0x800, 0x1000 * i + 0x840);
-		snprintf(name, sizeof(name), "seninf%u csi2 0x%x", i + 1, 0x1000 * i + 0xa00);
-		seninf_dump_range(m, priv, name, 0x1000 * i + 0xa00, 0x1000 * i + 0xb40);
-		snprintf(name, sizeof(name), "mux%u 0x%x", i, 0x1000 * i + 0xd00);
-		seninf_dump_range(m, priv, name, 0x1000 * i + 0xd00, 0x1000 * i + 0xd40);
+
+	seq_puts(m, "top:\n");
+	seq_printf(m, "  TOP_CTRL                = 0x%08x\n",
+		   readl(priv->base + SENINF_TOP_CTRL));
+	seq_printf(m, "  TOP_MUX_CTRL            = 0x%08x\n",
+		   readl(priv->base + SENINF_TOP_MUX_CTRL));
+	seq_printf(m, "  TOP_CAM_MUX_CTRL        = 0x%08x\n",
+		   readl(priv->base + SENINF_TOP_CAM_MUX_CTRL));
+	seq_printf(m, "  TOP_PHY_SENINF_CTL_CSI0 = 0x%08x\n",
+		   readl(priv->base + SENINF_TOP_PHY_SENINF_CTL_CSI0));
+	seq_printf(m, "  TOP_PHY_SENINF_CTL_CSI1 = 0x%08x\n",
+		   readl(priv->base + SENINF_TOP_PHY_SENINF_CTL_CSI1));
+	seq_printf(m, "  TOP_PHY_SENINF_CTL_CSI2 = 0x%08x\n",
+		   readl(priv->base + SENINF_TOP_PHY_SENINF_CTL_CSI2));
+
+	for (i = 0; i < priv->conf->nb_inputs; i++) {
+		void __iomem *b = priv->base + 0x1000 * i;
+
+		seq_printf(m, "seninf%u:\n", i + 1);
+		seq_printf(m, "  CTRL                    = 0x%08x\n",
+			   readl(b + SENINF_CTRL));
+		seq_printf(m, "  CTRL_EXT                = 0x%08x\n",
+			   readl(b + SENINF_CTRL_EXT));
+		seq_printf(m, "  TG1_SEN_CK              = 0x%08x\n",
+			   readl(b + SENINF_TG1_SEN_CK));
+		seq_printf(m, "  TG1_TM_CTL              = 0x%08x\n",
+			   readl(b + SENINF_TG1_TM_CTL));
+		seq_printf(m, "  TG1_TM_SIZE             = 0x%08x\n",
+			   readl(b + SENINF_TG1_TM_SIZE));
+		seq_printf(m, "  MIPI_RX_CON24           = 0x%08x\n",
+			   readl(b + MIPI_RX_CON24_CSI0));
+		seq_printf(m, "  CSI2_CTL                = 0x%08x\n",
+			   readl(b + SENINF_CSI2_CTL));
+		seq_printf(m, "  CSI2_LNRD_TIMING        = 0x%08x\n",
+			   readl(b + SENINF_CSI2_LNRD_TIMING));
+		seq_printf(m, "  CSI2_INT_EN             = 0x%08x\n",
+			   readl(b + SENINF_CSI2_INT_EN));
+		seq_printf(m, "  CSI2_INT_STATUS         = 0x%08x\n",
+			   readl(b + SENINF_CSI2_INT_STATUS));
+		seq_printf(m, "  CSI2_DGB_SEL            = 0x%08x\n",
+			   readl(b + SENINF_CSI2_DGB_SEL));
+		seq_printf(m, "  CSI2_DBG_PORT           = 0x%08x\n",
+			   readl(b + SENINF_CSI2_DBG_PORT));
+		seq_printf(m, "  CSI2_SPARE0             = 0x%08x\n",
+			   readl(b + SENINF_CSI2_SPARE0));
+		seq_printf(m, "  CSI2_LNRC_FSM           = 0x%08x\n",
+			   readl(b + SENINF_CSI2_LNRC_FSM));
+		seq_printf(m, "  CSI2_LNRD_FSM           = 0x%08x\n",
+			   readl(b + SENINF_CSI2_LNRD_FSM));
+		seq_printf(m, "  CSI2_FRAME_LINE_NUM     = 0x%08x\n",
+			   readl(b + SENINF_CSI2_FRAME_LINE_NUM));
+		seq_printf(m, "  CSI2_HSRX_DBG           = 0x%08x\n",
+			   readl(b + SENINF_CSI2_HSRX_DBG));
+		seq_printf(m, "  CSI2_HS_TRAIL           = 0x%08x\n",
+			   readl(b + SENINF_CSI2_HS_TRAIL));
+		seq_printf(m, "  CSI2_RESYNC_MERGE_CTL   = 0x%08x\n",
+			   readl(b + SENINF_CSI2_RESYNC_MERGE_CTL));
+		seq_printf(m, "  CSI2_INT_EN_EXT         = 0x%08x\n",
+			   readl(b + SENINF_CSI2_INT_EN_EXT));
+		seq_printf(m, "  CSI2_INT_STATUS_EXT     = 0x%08x\n",
+			   readl(b + SENINF_CSI2_INT_STATUS_EXT));
 	}
+
+	for (i = 0; i < priv->conf->nb_muxes; i++) {
+		void __iomem *b = priv->muxes[i].base;
+
+		seq_printf(m, "mux%u:\n", i);
+		seq_printf(m, "  MUX_CTRL                = 0x%08x\n",
+			   readl(b + SENINF_MUX_CTRL));
+		seq_printf(m, "  MUX_INTEN               = 0x%08x\n",
+			   readl(b + SENINF_MUX_INTEN));
+		seq_printf(m, "  MUX_INTSTA              = 0x%08x\n",
+			   readl(b + SENINF_MUX_INTSTA));
+		seq_printf(m, "  MUX_SIZE                = 0x%08x\n",
+			   readl(b + SENINF_MUX_SIZE));
+		seq_printf(m, "  MUX_DEBUG_1             = 0x%08x\n",
+			   readl(b + SENINF_MUX_DEBUG_1));
+		seq_printf(m, "  MUX_DEBUG_2             = 0x%08x\n",
+			   readl(b + SENINF_MUX_DEBUG_2));
+		seq_printf(m, "  MUX_SPARE               = 0x%08x\n",
+			   readl(b + SENINF_MUX_SPARE));
+		seq_printf(m, "  MUX_CTRL_EXT            = 0x%08x\n",
+			   readl(b + SENINF_MUX_CTRL_EXT));
+	}
+
 	pm_runtime_put(priv->dev);
 	return 0;
 }
