@@ -1315,6 +1315,28 @@ static int ov13b10_power_on(struct device *dev)
 	return 0;
 }
 
+static void ov13b10_log_stream_state(struct ov13b10 *ov13b)
+{
+	u32 r0100 = 0, r0303 = 0, r0305 = 0, r0325 = 0;
+	u32 r4800 = 0, r4837 = 0, r4885 = 0, cnt1 = 0, cnt2 = 0;
+
+	msleep(20);
+	ov13b10_read_reg(ov13b, 0x0100, OV13B10_REG_VALUE_08BIT, &r0100);
+	ov13b10_read_reg(ov13b, 0x0303, OV13B10_REG_VALUE_08BIT, &r0303);
+	ov13b10_read_reg(ov13b, 0x0305, OV13B10_REG_VALUE_08BIT, &r0305);
+	ov13b10_read_reg(ov13b, 0x0325, OV13B10_REG_VALUE_08BIT, &r0325);
+	ov13b10_read_reg(ov13b, 0x4800, OV13B10_REG_VALUE_08BIT, &r4800);
+	ov13b10_read_reg(ov13b, 0x4837, OV13B10_REG_VALUE_08BIT, &r4837);
+	ov13b10_read_reg(ov13b, 0x4885, OV13B10_REG_VALUE_08BIT, &r4885);
+	ov13b10_read_reg(ov13b, 0x486e, OV13B10_REG_VALUE_16BIT, &cnt1);
+	msleep(35);
+	ov13b10_read_reg(ov13b, 0x486e, OV13B10_REG_VALUE_16BIT, &cnt2);
+
+	dev_info(ov13b->dev,
+		 "stream on: mode=%02x pll=%02x/%02x/%02x 4800=%02x 4837=%02x 4885=%02x cnt=%04x->%04x\n",
+		 r0100, r0303, r0305, r0325, r4800, r4837, r4885, cnt1, cnt2);
+}
+
 static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 {
 	const struct ov13b10_reg_list *reg_list;
@@ -1370,9 +1392,15 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 	if (ret)
 		return ret;
 
-	return ov13b10_write_reg(ov13b, OV13B10_REG_MODE_SELECT,
-				 OV13B10_REG_VALUE_08BIT,
-				 OV13B10_MODE_STREAMING);
+	ret = ov13b10_write_reg(ov13b, OV13B10_REG_MODE_SELECT,
+				OV13B10_REG_VALUE_08BIT,
+				OV13B10_MODE_STREAMING);
+	if (ret)
+		return ret;
+
+	ov13b10_log_stream_state(ov13b);
+
+	return 0;
 }
 
 /* Stop streaming */

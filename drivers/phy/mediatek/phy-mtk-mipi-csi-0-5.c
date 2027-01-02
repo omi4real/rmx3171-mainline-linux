@@ -12,6 +12,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/phy/phy.h>
@@ -82,6 +83,73 @@ static void mtk_phy_csi_dphy_ana_eq_tune(void __iomem *base)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA18_CSIXA, RG_CSI1A_L1_EQ_BW, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_IS, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_BW, 1);
+}
+
+static void mtk_phy_csi_ana_eq_os_cal(struct mtk_mipi_cdphy_port *port)
+{
+	void __iomem *base = port->base;
+	unsigned int i;
+	u32 mask, val;
+	int ret;
+
+	for (i = 0; i < 2; i++) {
+		void __iomem *b = base + i * CSIXB_OFFSET;
+
+		if (port->type == CDPHY) {
+			mtk_phy_set_bits(b + MIPI_RX_ANA18_CSIXA,
+					 RG_CSI0A_L0_T0AB_EQ_OS_CAL_EN);
+			mtk_phy_set_bits(b + MIPI_RX_ANA1C_CSIXA,
+					 RG_CSI0A_L1_T1AB_EQ_OS_CAL_EN);
+			mtk_phy_set_bits(b + MIPI_RX_ANA20_CSI0A,
+					 RG_CSI0A_L2_T1BC_EQ_OS_CAL_EN);
+		} else {
+			mtk_phy_set_bits(b + MIPI_RX_ANA18_CSIXA,
+					 RG_CSI1A_L0_EQ_OS_CAL_EN |
+					 RG_CSI1A_L1_EQ_OS_CAL_EN);
+			mtk_phy_set_bits(b + MIPI_RX_ANA1C_CSIXA,
+					 RG_CSI1A_L2_EQ_OS_CAL_EN);
+		}
+	}
+
+	mask = port->type == CDPHY ? CSI0_OS_CAL_CPLT_MASK :
+				     CSI1_OS_CAL_CPLT_MASK;
+	usleep_range(1, 5);
+
+	for (i = 0; i < 2; i++) {
+		void __iomem *b = base + i * CSIXB_OFFSET;
+
+		ret = readl_poll_timeout(b + MIPI_RX_ANA48_CSIXA, val,
+					 (val & mask) == mask, 30, 3000);
+		if (ret)
+			dev_warn(port->dev,
+				 "csi_%c EQ offset cal timeout: ana48=0x%08x (mask=0x%x)\n",
+				 i ? 'b' : 'a', val, mask);
+	}
+}
+
+static void mtk_phy_csi_ana_eq_os_cal_clear(struct mtk_mipi_cdphy_port *port)
+{
+	void __iomem *base = port->base;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		void __iomem *b = base + i * CSIXB_OFFSET;
+
+		if (port->type == CDPHY) {
+			mtk_phy_clear_bits(b + MIPI_RX_ANA18_CSIXA,
+					   RG_CSI0A_L0_T0AB_EQ_OS_CAL_EN);
+			mtk_phy_clear_bits(b + MIPI_RX_ANA1C_CSIXA,
+					   RG_CSI0A_L1_T1AB_EQ_OS_CAL_EN);
+			mtk_phy_clear_bits(b + MIPI_RX_ANA20_CSI0A,
+					   RG_CSI0A_L2_T1BC_EQ_OS_CAL_EN);
+		} else {
+			mtk_phy_clear_bits(b + MIPI_RX_ANA18_CSIXA,
+					   RG_CSI1A_L0_EQ_OS_CAL_EN |
+					   RG_CSI1A_L1_EQ_OS_CAL_EN);
+			mtk_phy_clear_bits(b + MIPI_RX_ANA1C_CSIXA,
+					   RG_CSI1A_L2_EQ_OS_CAL_EN);
+		}
+	}
 }
 
 static int mtk_mipi_phy_power_on(struct phy *phy)
@@ -176,6 +244,7 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	usleep_range(20, 40);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
+	usleep_range(1, 5);
 
 	ana00_a = readl(base + MIPI_RX_ANA00_CSIXA);
 	ana00_b = readl(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA);
@@ -186,6 +255,8 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 		dev_warn(port->dev,
 			 "bandgap enable readback mismatch: ana00_a=0x%08x ana00_b=0x%08x\n",
 			 ana00_a, ana00_b);
+
+	mtk_phy_csi_ana_eq_os_cal(port);
 
 	port->powered = true;
 	mutex_unlock(&port->lock);
@@ -199,6 +270,8 @@ static int mtk_mipi_phy_power_off(struct phy *phy)
 	void __iomem *base = port->base;
 
 	mutex_lock(&port->lock);
+
+	mtk_phy_csi_ana_eq_os_cal_clear(port);
 
 	/* Disable MIPI BG. */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
@@ -281,6 +354,10 @@ static int mtk_mipi_phy_regs_show(struct seq_file *m, void *unused)
 
 		seq_printf(m, "csi_%c:\n", i ? 'b' : 'a');
 		seq_printf(m, "  ANA00     = 0x%08x\n", readl(b + MIPI_RX_ANA00_CSIXA));
+		seq_printf(m, "  ANA04     = 0x%08x\n", readl(b + MIPI_RX_ANA04_CSIXA));
+		seq_printf(m, "  ANA08     = 0x%08x\n", readl(b + MIPI_RX_ANA08_CSIXA));
+		seq_printf(m, "  ANA0C     = 0x%08x\n", readl(b + MIPI_RX_ANA0C_CSIXA));
+		seq_printf(m, "  ANA10     = 0x%08x\n", readl(b + MIPI_RX_ANA10_CSIXA));
 		seq_printf(m, "  ANA18     = 0x%08x\n", readl(b + MIPI_RX_ANA18_CSIXA));
 		seq_printf(m, "  ANA1C     = 0x%08x\n", readl(b + MIPI_RX_ANA1C_CSIXA));
 		if (port->type == CDPHY)
@@ -290,7 +367,9 @@ static int mtk_mipi_phy_regs_show(struct seq_file *m, void *unused)
 		if (port->type == CDPHY)
 			seq_printf(m, "  ANA40     = 0x%08x\n",
 				   readl(b + MIPI_RX_ANA40_CSIXA));
+		seq_printf(m, "  ANA48     = 0x%08x\n", readl(b + MIPI_RX_ANA48_CSIXA));
 		seq_printf(m, "  WRAPPER80 = 0x%08x\n", readl(b + MIPI_RX_WRAPPER80_CSIXA));
+		seq_printf(m, "  ANAA4     = 0x%08x\n", readl(b + MIPI_RX_ANAA4_CSIXA));
 		seq_printf(m, "  ANAA8     = 0x%08x\n", readl(b + MIPI_RX_ANAA8_CSIXA));
 	}
 

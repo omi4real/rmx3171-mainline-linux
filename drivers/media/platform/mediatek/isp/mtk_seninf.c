@@ -75,14 +75,6 @@ static const u8 port_to_seninf_id_mt8183[] = {
 	[CSI_PORT_0B] = SENINF_2,
 };
 
-/* MT6768: 4 inputs (SENINF1..4), CSI2 lands on SENINF4. */
-static const u8 port_to_seninf_id_mt6768[] = {
-	[CSI_PORT_0] = SENINF_1,
-	[CSI_PORT_1] = SENINF_3,
-	[CSI_PORT_2] = SENINF_4,
-	[CSI_PORT_0B] = SENINF_2,
-};
-
 enum mtk_seninf_phy_mode {
 	SENINF_PHY_MODE_NONE,
 	SENINF_PHY_MODE_4D1C,
@@ -145,7 +137,7 @@ module_param(hs_trail_override, int, 0644);
 MODULE_PARM_DESC(hs_trail_override, "CSI2 HS_TRAIL_PARAMETER override (-1 = SoC default)");
 static int ch0_csi_port = -1;
 module_param(ch0_csi_port, int, 0644);
-MODULE_PARM_DESC(ch0_csi_port, "Override channel 0 CSI PHY port (-1 = DT port 0/CSI0, 2 = CSI2/SENINF4)");
+MODULE_PARM_DESC(ch0_csi_port, "Override channel 0 CSI PHY port (-1 = DT port 0/CSI0, 2 = CSI2/SENINF5)");
 /* MT8183: CAM2 feeds CAMSV1 and CAM3 feeds CAMSV2 (same as MT8365, found on HW). */
 static int cam_mux_out = 2;
 module_param(cam_mux_out, int, 0644);
@@ -565,6 +557,9 @@ static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
 				  DPHY_MODE, 0 /* 4D1C */);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
 				  CK_SEL_1, input->bus.clock_lane);
+		if (priv->conf->set_ck_sel_2)
+			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
+					  CK_SEL_2, 2);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
 				  PHY_SENINF_LANE_MUX_CSI1_EN, 1);
 	}
@@ -739,6 +734,7 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 							     num_data_lanes));
 
 	/* CSI2 control */
+	mtk_seninf_input_write(input, SENINF_CSI2_LNRC_FSM, 0x10);
 	val = mtk_seninf_input_read(input, SENINF_CSI2_CTL)
 	      | (FIELD_PREP(SENINF_CSI2_CTL_ED_SEL,
 			    DATA_HEADER_ORDER_DI_WCL_WCH)
@@ -924,6 +920,8 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 			  SENINF_PAD_10BIT);
 	mtk_seninf_update(priv, SENINF_CTRL, SENINF_SRC_SEL, 1);
 	mtk_seninf_update(priv, SENINF_CTRL_EXT, SENINF_TESTMDL_IP_EN, 1);
+	mtk_seninf_write(priv, SENINF_TG1_PH_CNT, 0x0);
+	mtk_seninf_write(priv, SENINF_TG1_SEN_CK, 0x00010001);
 	mtk_seninf_write(priv, SENINF_TG1_TM_SIZE,
 			 FIELD_PREP(SENINF_TG1_TM_SIZE_TM_LINE,
 				    format->height + 8) |
@@ -1117,6 +1115,14 @@ static void mtk_seninf_stop(struct mtk_seninf_input *input,
 	if (input->tm_clk_enabled) {
 		mutex_lock(&input->seninf->lock);
 		mtk_seninf_write(input->seninf, SENINF_TG1_TM_CTL, 0);
+		mtk_seninf_update(input->seninf, SENINF_CTRL_EXT,
+				  SENINF_TESTMDL_IP_EN, 0);
+		mtk_seninf_update(input->seninf, SENINF_CTRL,
+				  SENINF_SRC_SEL, 0);
+		if (input->seninf_id != SENINF_1)
+			mtk_seninf_update(input->seninf, SENINF_CTRL,
+					  SENINF_EN, 0);
+		mtk_seninf_top_mux_setup(input->seninf, input->seninf_id, mux);
 		mutex_unlock(&input->seninf->lock);
 		clk_disable_unprepare(input->seninf->camtm_clk);
 		input->tm_clk_enabled = false;
@@ -1700,6 +1706,7 @@ err_clean_media:
 static int seninf_regs_show(struct seq_file *m, void *unused)
 {
 	struct mtk_seninf *priv = m->private;
+	unsigned int nb_seninf = priv->conf->nb_inputs;
 	unsigned int i;
 
 	if (!pm_runtime_get_if_in_use(priv->dev)) {
@@ -1721,7 +1728,11 @@ static int seninf_regs_show(struct seq_file *m, void *unused)
 	seq_printf(m, "  TOP_PHY_SENINF_CTL_CSI2 = 0x%08x\n",
 		   readl(priv->base + SENINF_TOP_PHY_SENINF_CTL_CSI2));
 
-	for (i = 0; i < priv->conf->nb_inputs; i++) {
+	if (priv->phy[CSI_PORT_2] &&
+	    priv->conf->port_to_seninf_id[CSI_PORT_2] >= nb_seninf)
+		nb_seninf = priv->conf->port_to_seninf_id[CSI_PORT_2] + 1;
+
+	for (i = 0; i < nb_seninf; i++) {
 		void __iomem *b = priv->base + 0x1000 * i;
 
 		seq_printf(m, "seninf%u:\n", i + 1);
@@ -1932,7 +1943,7 @@ static const struct mtk_seninf_conf seninf_8183_conf = {
 	.port_to_seninf_id = port_to_seninf_id_mt8183,
 };
 
-/* MT6768: 4 inputs (SENINF1..4), 4 MUX (one per page at +0xd00). */
+/* MT6768: 4 active DT inputs (CSI0/1/2), 4 MUX, CSI2 lands on SENINF5. */
 static const struct mtk_seninf_conf seninf_6768_conf = {
 	.model = "mtk-camsys-mt6768",
 	.nb_inputs = 4,
@@ -1941,9 +1952,9 @@ static const struct mtk_seninf_conf seninf_6768_conf = {
 	.two_pixel_mode = true,
 	.set_ck_sel_2 = true,
 	.init_top_ctrl = true,
-	.csi2_spare0_hq = false,
+	.csi2_spare0_hq = true,
 	.hs_trail = 0x1b,
-	.port_to_seninf_id = port_to_seninf_id_mt6768,
+	.port_to_seninf_id = port_to_seninf_id_mt8183,
 };
 
 static const struct of_device_id mtk_seninf_of_match[] = {
