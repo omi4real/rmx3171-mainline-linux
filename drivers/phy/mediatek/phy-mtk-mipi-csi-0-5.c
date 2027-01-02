@@ -30,6 +30,13 @@ struct mtk_mipi_csi_conf {
 	bool set_csi_en;
 };
 
+static bool eq_os_cal = true;
+module_param(eq_os_cal, bool, 0644);
+MODULE_PARM_DESC(eq_os_cal, "run analog EQ offset calibration on power on (default: true)");
+static bool byteck_inv = true;
+module_param(byteck_inv, bool, 0644);
+MODULE_PARM_DESC(byteck_inv, "invert MIPI RX byte clock in ANAA8 (default: true)");
+
 struct mtk_mipi_cdphy_port {
 	struct device *dev;
 	void __iomem *base;
@@ -43,6 +50,7 @@ struct mtk_mipi_cdphy_port {
 	struct mutex lock;
 	struct dentry *dbg;
 	bool powered;
+	bool eq_os_cal_done;
 };
 
 enum PHY_TYPE {
@@ -213,16 +221,19 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
 
 	/* Byte clock invert */
-	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_DPHY_L1_BYTECK_INVERT, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L2_T1_BYTECK_INVERT, 1);
+	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA,
+			     RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, byteck_inv ? 1 : 0);
+	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA,
+			     RG_CSIXA_DPHY_L1_BYTECK_INVERT, byteck_inv ? 1 : 0);
+	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA,
+			     RG_CSIXA_CDPHY_L2_T1_BYTECK_INVERT, byteck_inv ? 1 : 0);
 
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANAA8_CSIXA,
-			     RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, 1);
+			     RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, byteck_inv ? 1 : 0);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANAA8_CSIXA,
-			     RG_CSIXA_DPHY_L1_BYTECK_INVERT, 1);
+			     RG_CSIXA_DPHY_L1_BYTECK_INVERT, byteck_inv ? 1 : 0);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANAA8_CSIXA,
-			     RG_CSIXA_CDPHY_L2_T1_BYTECK_INVERT, 1);
+			     RG_CSIXA_CDPHY_L2_T1_BYTECK_INVERT, byteck_inv ? 1 : 0);
 
 	/* Start ANA EQ tuning */
 	if (port->type == CDPHY)
@@ -256,7 +267,12 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 			 "bandgap enable readback mismatch: ana00_a=0x%08x ana00_b=0x%08x\n",
 			 ana00_a, ana00_b);
 
-	mtk_phy_csi_ana_eq_os_cal(port);
+	if (eq_os_cal) {
+		mtk_phy_csi_ana_eq_os_cal(port);
+		port->eq_os_cal_done = true;
+	} else {
+		port->eq_os_cal_done = false;
+	}
 
 	port->powered = true;
 	mutex_unlock(&port->lock);
@@ -271,7 +287,10 @@ static int mtk_mipi_phy_power_off(struct phy *phy)
 
 	mutex_lock(&port->lock);
 
-	mtk_phy_csi_ana_eq_os_cal_clear(port);
+	if (port->eq_os_cal_done) {
+		mtk_phy_csi_ana_eq_os_cal_clear(port);
+		port->eq_os_cal_done = false;
+	}
 
 	/* Disable MIPI BG. */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);

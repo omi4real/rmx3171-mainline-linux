@@ -13,6 +13,10 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
 
+static bool cont_clk;
+module_param(cont_clk, bool, 0644);
+MODULE_PARM_DESC(cont_clk, "enable continuous MIPI clock (0x4800=0x44 instead of stock 0x64)");
+
 #define OV13B10_REG_VALUE_08BIT		1
 #define OV13B10_REG_VALUE_16BIT		2
 #define OV13B10_REG_VALUE_24BIT		3
@@ -596,6 +600,16 @@ static const struct ov13b10_reg ov13b10_pll_24mhz_regs[] = {
 	{0x0325, 0x50},
 	{0x3822, 0x04},
 	{0x4837, 0x0f},
+	{0x4885, 0x0f},
+};
+
+/* 24 MHz XVCLK preview PLL settings matching stock binned mode (<= 2104) */
+static const struct ov13b10_reg ov13b10_pll_24mhz_preview_regs[] = {
+	{0x0303, 0x01},
+	{0x0305, 0x23},
+	{0x0325, 0x50},
+	{0x3822, 0x04},
+	{0x4837, 0x1d},
 	{0x4885, 0x0f},
 };
 
@@ -1330,7 +1344,7 @@ static int ov13b10_power_on(struct device *dev)
 
 static void ov13b10_log_stream_state(struct ov13b10 *ov13b)
 {
-	u32 r0100 = 0, r0303 = 0, r0305 = 0, r0325 = 0;
+	u32 r0100 = 0, r0303 = 0, r0305 = 0, r0325 = 0, r3016 = 0;
 	u32 r380e = 0, r3500 = 0, r4800 = 0, r4837 = 0, r4885 = 0;
 	u32 r5000 = 0, r5080 = 0, temp = 0;
 
@@ -1339,6 +1353,7 @@ static void ov13b10_log_stream_state(struct ov13b10 *ov13b)
 	ov13b10_read_reg(ov13b, 0x0303, OV13B10_REG_VALUE_08BIT, &r0303);
 	ov13b10_read_reg(ov13b, 0x0305, OV13B10_REG_VALUE_08BIT, &r0305);
 	ov13b10_read_reg(ov13b, 0x0325, OV13B10_REG_VALUE_08BIT, &r0325);
+	ov13b10_read_reg(ov13b, 0x3016, OV13B10_REG_VALUE_08BIT, &r3016);
 	ov13b10_read_reg(ov13b, 0x380e, OV13B10_REG_VALUE_16BIT, &r380e);
 	ov13b10_read_reg(ov13b, 0x3500, OV13B10_REG_VALUE_24BIT, &r3500);
 	ov13b10_read_reg(ov13b, 0x4800, OV13B10_REG_VALUE_08BIT, &r4800);
@@ -1351,8 +1366,8 @@ static void ov13b10_log_stream_state(struct ov13b10 *ov13b)
 	ov13b10_read_reg(ov13b, 0x4d13, OV13B10_REG_VALUE_08BIT, &temp);
 
 	dev_info(ov13b->dev,
-		 "stream on: mode=%02x pll=%02x/%02x/%02x vts=%04x exp=%06x 4800=%02x 4837=%02x 4885=%02x 5000=%02x 5080=%02x temp=%02x\n",
-		 r0100, r0303, r0305, r0325, r380e, r3500,
+		 "stream on: mode=%02x pll=%02x/%02x/%02x 3016=%02x vts=%04x exp=%06x 4800=%02x 4837=%02x 4885=%02x 5000=%02x 5080=%02x temp=%02x\n",
+		 r0100, r0303, r0305, r0325, r3016, r380e, r3500,
 		 r4800, r4837, r4885, r5000, r5080, temp);
 }
 
@@ -1393,10 +1408,15 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 
 	/* Apply 24 MHz PLL override after mode table (which writes 0x0305=0xaf) */
 	if (ov13b->xclk_freq == OV13B10_EXT_CLK_24MHZ) {
-		struct ov13b10_reg_list pll_24mhz = {
-			.num_of_regs = ARRAY_SIZE(ov13b10_pll_24mhz_regs),
-			.regs = ov13b10_pll_24mhz_regs,
-		};
+		struct ov13b10_reg_list pll_24mhz;
+
+		if (ov13b->cur_mode->width <= 2104) {
+			pll_24mhz.num_of_regs = ARRAY_SIZE(ov13b10_pll_24mhz_preview_regs);
+			pll_24mhz.regs = ov13b10_pll_24mhz_preview_regs;
+		} else {
+			pll_24mhz.num_of_regs = ARRAY_SIZE(ov13b10_pll_24mhz_regs);
+			pll_24mhz.regs = ov13b10_pll_24mhz_regs;
+		}
 
 		ret = ov13b10_write_reg_list(ov13b, &pll_24mhz);
 		if (ret) {
@@ -1410,6 +1430,13 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 	ret =  __v4l2_ctrl_handler_setup(ov13b->sd.ctrl_handler);
 	if (ret)
 		return ret;
+
+	if (cont_clk) {
+		ret = ov13b10_write_reg(ov13b, 0x4800,
+					OV13B10_REG_VALUE_08BIT, 0x44);
+		if (ret)
+			return ret;
+	}
 
 	ret = ov13b10_write_reg(ov13b, OV13B10_REG_MODE_SELECT,
 				OV13B10_REG_VALUE_08BIT,

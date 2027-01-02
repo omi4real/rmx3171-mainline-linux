@@ -128,7 +128,7 @@ module_param(test_model, int, 0644);
 MODULE_PARM_DESC(test_model, "route internal SENINF test-model color bars into active MUX instead of CSI-2 RX (0 = off, 1 = on)");
 static int tm_src = -1;
 module_param(tm_src, int, 0644);
-MODULE_PARM_DESC(tm_src, "SENINF instance for internal test-model generator (-1 = channel's own input, 0 = SENINF1, 2 = SENINF3)");
+MODULE_PARM_DESC(tm_src, "SENINF instance for internal test-model generator (-1 = mux's paired SENINF: 0 for MUX0/CAMSV0, 1 for MUX1/CAMSV1)");
 static int lens_focus = -1;
 module_param(lens_focus, int, 0644);
 MODULE_PARM_DESC(lens_focus, "lens (VCM) position applied while streaming, returned to 0 afterwards (-1 = leave lens alone)");
@@ -138,9 +138,21 @@ MODULE_PARM_DESC(settle_delay, "CSI2 DATA_SETTLE_PARAMETER override (-1 = auto f
 static int hs_trail_override = -1;
 module_param(hs_trail_override, int, 0644);
 MODULE_PARM_DESC(hs_trail_override, "CSI2 HS_TRAIL_PARAMETER override (-1 = SoC default)");
+static int csi_clock_hs_opt;
+module_param(csi_clock_hs_opt, int, 0644);
+MODULE_PARM_DESC(csi_clock_hs_opt, "SENINF_CSI2_CTL.CLOCK_HS_OPTION (0 = default, 1 = enable)");
+static int csi_ck_sel_2 = -1;
+module_param(csi_ck_sel_2, int, 0644);
+MODULE_PARM_DESC(csi_ck_sel_2, "TOP_PHY_SENINF_CTL_CSI*.CK_SEL_2 override (-1 = SoC default CSI0-only 2, 0..3 = force on active port)");
+static bool post_rst;
+module_param(post_rst, bool, 0644);
+MODULE_PARM_DESC(post_rst, "pulse SENINF_CTRL_CSI2_SW_RST after sensor stream-on (default: false)");
 static int ch0_csi_port = -1;
 module_param(ch0_csi_port, int, 0644);
-MODULE_PARM_DESC(ch0_csi_port, "Override channel 0 CSI PHY port (-1 = DT port 0/CSI0, 2 = CSI2/SENINF5)");
+MODULE_PARM_DESC(ch0_csi_port, "Override channel 0 CSI port (-1 = DT, 0 = CSI0/SENINF1, 1 = CSI1/SENINF3, 2 = CSI2/SENINF5, 3 = CSI2/SENINF4)");
+static int ch1_csi_port = -1;
+module_param(ch1_csi_port, int, 0644);
+MODULE_PARM_DESC(ch1_csi_port, "Override channel 1 CSI port (-1 = DT, 0 = CSI0/SENINF1, 1 = CSI1/SENINF3, 2 = CSI2/SENINF5, 3 = CSI2/SENINF4)");
 /* MT8183: CAM2 feeds CAMSV1 and CAM3 feeds CAMSV2 (same as MT8365, found on HW). */
 static int cam_mux_out = 2;
 module_param(cam_mux_out, int, 0644);
@@ -537,46 +549,68 @@ static void __mtk_seninf_mux_update(struct mtk_seninf_mux *mux, u32 reg,
  * MUX and thus no output CAM MUX crossbar switch.
  */
 
-static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
+static void mtk_seninf_setup_top_phy_port(struct mtk_seninf *priv,
+					  enum mtk_seninf_port csi_port,
+					  u32 clock_lane)
 {
-	/* CSI0 */
-	if (priv->inputs[CSI_PORT_0].phy) {
-		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_0];
-
+	switch (csi_port) {
+	case CSI_PORT_0:
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
 				  DPHY_MODE, 0 /* 4D1C */);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
-				  CK_SEL_1, input->bus.clock_lane);
-		if (priv->conf->set_ck_sel_2)
+				  CK_SEL_1, clock_lane);
+		if (csi_ck_sel_2 >= 0)
+			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
+					  CK_SEL_2, csi_ck_sel_2 & 0x3);
+		else if (priv->conf->set_ck_sel_2)
 			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
 					  CK_SEL_2, 2);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
 				  PHY_SENINF_LANE_MUX_CSI0_EN, 1);
-	}
-
-	/* CSI1 */
-	if (priv->inputs[CSI_PORT_1].phy) {
-		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_1];
-
+		break;
+	case CSI_PORT_1:
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
 				  DPHY_MODE, 0 /* 4D1C */);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
-				  CK_SEL_1, input->bus.clock_lane);
+				  CK_SEL_1, clock_lane);
+		if (csi_ck_sel_2 >= 0)
+			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
+					  CK_SEL_2, csi_ck_sel_2 & 0x3);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
 				  PHY_SENINF_LANE_MUX_CSI1_EN, 1);
-	}
-
-	/* CSI2 */
-	if (priv->inputs[CSI_PORT_2].phy) {
-		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_2];
-
+		break;
+	case CSI_PORT_2:
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
 				  DPHY_MODE, 0 /* 4D1C */);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
-				  CK_SEL_1, input->bus.clock_lane);
+				  CK_SEL_1, clock_lane);
+		if (csi_ck_sel_2 >= 0)
+			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
+					  CK_SEL_2, csi_ck_sel_2 & 0x3);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
 				  PHY_SENINF_LANE_MUX_CSI2_EN, 1);
+		break;
+	default:
+		break;
 	}
+}
+
+static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
+{
+	/* CSI0 */
+	if (priv->inputs[CSI_PORT_0].phy)
+		mtk_seninf_setup_top_phy_port(priv, CSI_PORT_0,
+					      priv->inputs[CSI_PORT_0].bus.clock_lane);
+
+	/* CSI1 */
+	if (priv->inputs[CSI_PORT_1].phy)
+		mtk_seninf_setup_top_phy_port(priv, CSI_PORT_1,
+					      priv->inputs[CSI_PORT_1].bus.clock_lane);
+
+	/* CSI2 */
+	if (priv->inputs[CSI_PORT_2].phy)
+		mtk_seninf_setup_top_phy_port(priv, CSI_PORT_2,
+					      priv->inputs[CSI_PORT_2].bus.clock_lane);
 }
 
 static void mtk_seninf_input_setup_csi2_rx(struct mtk_seninf_input *input)
@@ -704,8 +738,14 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	if (fmtinfo->flags & MTK_SENINF_FORMAT_DPCM)
 		val = SENINF_CSI2_DPCM_DI_2A_DPCM_EN;
 	else
-		val = SENINF_CSI2_DPCM_DI_30_DPCM_EN;
+		val = 0;
 	mtk_seninf_input_write(input, SENINF_CSI2_DPCM, val);
+
+	/* Clear VC/DT interleaving filters (matching stock setSeninfVC) */
+	mtk_seninf_input_write(input, SENINF_CSI2_DI, 0);
+	mtk_seninf_input_write(input, SENINF_CSI2_DI_CTRL, 0);
+	mtk_seninf_input_write(input, SENINF_CSI2_DI_EXT, 0);
+	mtk_seninf_input_write(input, SENINF_CSI2_DI_CTRL_EXT, 0);
 
 	/* Settle delay */
 	mtk_seninf_input_update(input, SENINF_CSI2_LNRD_TIMING,
@@ -734,7 +774,8 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	mtk_seninf_input_update(input, SENINF_CSI2_DPHY_SYNC, SYNC_SEQ_PAT_0,
 				0x001d);
 
-	mtk_seninf_input_update(input, SENINF_CSI2_CTL, CLOCK_HS_OPTION, 0);
+	mtk_seninf_input_update(input, SENINF_CSI2_CTL, CLOCK_HS_OPTION,
+				csi_clock_hs_opt ? 1 : 0);
 	mtk_seninf_input_update(input, SENINF_CSI2_CTL, HSRX_DET_EN, 0);
 	mtk_seninf_input_update(input, SENINF_CSI2_CTL, HS_TRAIL_EN, 1);
 	mtk_seninf_input_update(input, SENINF_CSI2_HS_TRAIL, HS_TRAIL_PARAMETER,
@@ -881,12 +922,12 @@ static void mtk_seninf_top_mux_setup(struct mtk_seninf *priv,
 		 mtk_seninf_read(priv, SENINF_TOP_MUX_CTRL), val);
 }
 
-static enum mtk_seninf_id mtk_seninf_tm_id(const struct mtk_seninf_input *input)
+static enum mtk_seninf_id mtk_seninf_tm_id(const struct mtk_seninf_mux *mux)
 {
 	if (tm_src >= 0 && tm_src <= SENINF_4)
 		return (enum mtk_seninf_id)tm_src;
 
-	return input->seninf_id;
+	return (enum mtk_seninf_id)mux->mux_id;
 }
 
 static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
@@ -895,7 +936,7 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 {
 	struct mtk_seninf *priv = input->seninf;
 	const struct v4l2_mbus_framefmt *format;
-	enum mtk_seninf_id tm_id = mtk_seninf_tm_id(input);
+	enum mtk_seninf_id tm_id = mtk_seninf_tm_id(mux);
 	void __iomem *tm_base = priv->base + 0x1000 * tm_id;
 	u32 val, rst_mask;
 
@@ -1023,6 +1064,62 @@ static void mtk_seninf_restore_csi2_override(struct mtk_seninf_input *input)
 	input->csi2_override_active = false;
 }
 
+static bool mtk_seninf_apply_csi_override(struct mtk_seninf *priv,
+					  struct mtk_seninf_input *input)
+{
+	enum mtk_seninf_port target_port;
+	enum mtk_seninf_id target_seninf;
+	int override;
+
+	if (input->pad == CSI_PORT_0)
+		override = ch0_csi_port;
+	else if (input->pad == CSI_PORT_1)
+		override = ch1_csi_port;
+	else
+		return false;
+
+	switch (override) {
+	case 0:
+		target_port = CSI_PORT_0;
+		target_seninf = SENINF_1;
+		break;
+	case 1:
+		target_port = CSI_PORT_1;
+		target_seninf = SENINF_3;
+		break;
+	case 2:
+		target_port = CSI_PORT_2;
+		target_seninf = SENINF_5;
+		break;
+	case 3:
+		target_port = CSI_PORT_2;
+		target_seninf = SENINF_4;
+		break;
+	default:
+		return false;
+	}
+
+	if (!priv->phy[target_port])
+		return false;
+
+	input->orig_seninf_id = input->seninf_id;
+	input->orig_base = input->base;
+	input->orig_phy = input->phy;
+	input->seninf_id = target_seninf;
+	input->base = priv->base + 0x1000 * target_seninf;
+	input->phy = priv->phy[target_port];
+	input->csi2_override_active = true;
+
+	dev_info(priv->dev, "override ch%u -> csi%u seninf%u\n",
+		 input->pad, target_port, target_seninf + 1);
+
+	mutex_lock(&priv->lock);
+	mtk_seninf_setup_top_phy_port(priv, target_port, input->bus.clock_lane);
+	mutex_unlock(&priv->lock);
+
+	return true;
+}
+
 static int mtk_seninf_start(struct mtk_seninf *priv,
 			    struct v4l2_subdev_state *state,
 			    struct mtk_seninf_input *input,
@@ -1042,25 +1139,7 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 		mutex_unlock(&priv->lock);
 	}
 
-	if (input->pad == CSI_PORT_0 && ch0_csi_port == CSI_PORT_2 &&
-	    priv->phy[CSI_PORT_2]) {
-		input->orig_seninf_id = input->seninf_id;
-		input->orig_base = input->base;
-		input->orig_phy = input->phy;
-		input->seninf_id = priv->conf->port_to_seninf_id[CSI_PORT_2];
-		input->base = priv->base + 0x1000 * input->seninf_id;
-		input->phy = priv->phy[CSI_PORT_2];
-		input->csi2_override_active = true;
-
-		mutex_lock(&priv->lock);
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
-				  DPHY_MODE, 0 /* 4D1C */);
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
-				  CK_SEL_1, input->bus.clock_lane);
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI2,
-				  PHY_SENINF_LANE_MUX_CSI2_EN, 1);
-		mutex_unlock(&priv->lock);
-	} else {
+	if (!mtk_seninf_apply_csi_override(priv, input)) {
 		mutex_lock(&priv->lock);
 		mtk_seninf_csi2_setup_phy(priv);
 		mutex_unlock(&priv->lock);
@@ -1154,6 +1233,23 @@ static void mtk_seninf_stop(struct mtk_seninf_input *input,
  * V4L2 Subdev Operations
  */
 
+static void mtk_seninf_log_csi2_state(struct mtk_seninf_input *input,
+				      const char *phase)
+{
+	dev_info(input->seninf->dev,
+		 "seninf%u %s: ctl=%08x tim=%08x int=%08x/%08x lnrc=%02x lnrd=%08x hsrx=%08x dbg=%08x fln=%08x\n",
+		 input->seninf_id + 1, phase,
+		 mtk_seninf_input_read(input, SENINF_CSI2_CTL),
+		 mtk_seninf_input_read(input, SENINF_CSI2_LNRD_TIMING),
+		 mtk_seninf_input_read(input, SENINF_CSI2_INT_STATUS),
+		 mtk_seninf_input_read(input, SENINF_CSI2_INT_STATUS_EXT),
+		 mtk_seninf_input_read(input, SENINF_CSI2_LNRC_FSM),
+		 mtk_seninf_input_read(input, SENINF_CSI2_LNRD_FSM),
+		 mtk_seninf_input_read(input, SENINF_CSI2_HSRX_DBG),
+		 mtk_seninf_input_read(input, SENINF_CSI2_DBG_PORT),
+		 mtk_seninf_input_read(input, SENINF_CSI2_FRAME_LINE_NUM));
+}
+
 static int seninf_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -1189,11 +1285,35 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		goto err_pm_put;
 
+	if (!(test_model || test_pattern))
+		mtk_seninf_log_csi2_state(input, "pre-stream");
+
 	ret = v4l2_subdev_enable_streams(source, input->source_pad->index, BIT(0));
 	if (ret) {
 		dev_err(priv->dev, "failed to start source %s: %d\n",
 			source->entity.name, ret);
 		goto err_no_stream;
+	}
+
+	if (!(test_model || test_pattern)) {
+		mtk_seninf_input_write(input, SENINF_CSI2_INT_STATUS,
+				       0xffffffff);
+		mtk_seninf_input_write(input, SENINF_CSI2_INT_STATUS_EXT,
+				       0x1f);
+		if (post_rst) {
+			mtk_seninf_input_update(input, SENINF_CTRL,
+						CSI2_SW_RST, 1);
+			udelay(1);
+			mtk_seninf_input_update(input, SENINF_CTRL,
+						CSI2_SW_RST, 0);
+			mtk_seninf_input_write(input, SENINF_CSI2_INT_STATUS,
+					       0xffffffff);
+			mtk_seninf_input_write(input,
+					       SENINF_CSI2_INT_STATUS_EXT,
+					       0x1f);
+		}
+		msleep(50);
+		mtk_seninf_log_csi2_state(input, "post-stream");
 	}
 
 	return 0;
@@ -1500,6 +1620,7 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
 		ret = PTR_ERR(input->phy);
 		goto out;
 	}
+	priv->phy[port] = input->phy;
 	input->phy_mode = SENINF_PHY_MODE_4D1C;
 
 	asd->input = input;
@@ -1754,6 +1875,8 @@ static int seninf_regs_show(struct seq_file *m, void *unused)
 			   readl(b + MIPI_RX_CON24_CSI0));
 		seq_printf(m, "  CSI2_CTL                = 0x%08x\n",
 			   readl(b + SENINF_CSI2_CTL));
+		seq_printf(m, "  CSI2_LNRC_TIMING        = 0x%08x\n",
+			   readl(b + SENINF_CSI2_LNRC_TIMING));
 		seq_printf(m, "  CSI2_LNRD_TIMING        = 0x%08x\n",
 			   readl(b + SENINF_CSI2_LNRD_TIMING));
 		seq_printf(m, "  CSI2_INT_EN             = 0x%08x\n",
@@ -1774,14 +1897,20 @@ static int seninf_regs_show(struct seq_file *m, void *unused)
 			   readl(b + SENINF_CSI2_FRAME_LINE_NUM));
 		seq_printf(m, "  CSI2_HSRX_DBG           = 0x%08x\n",
 			   readl(b + SENINF_CSI2_HSRX_DBG));
+		seq_printf(m, "  CSI2_DI                 = 0x%08x\n",
+			   readl(b + SENINF_CSI2_DI));
 		seq_printf(m, "  CSI2_HS_TRAIL           = 0x%08x\n",
 			   readl(b + SENINF_CSI2_HS_TRAIL));
+		seq_printf(m, "  CSI2_DI_CTRL            = 0x%08x\n",
+			   readl(b + SENINF_CSI2_DI_CTRL));
 		seq_printf(m, "  CSI2_RESYNC_MERGE_CTL   = 0x%08x\n",
 			   readl(b + SENINF_CSI2_RESYNC_MERGE_CTL));
 		seq_printf(m, "  CSI2_INT_EN_EXT         = 0x%08x\n",
 			   readl(b + SENINF_CSI2_INT_EN_EXT));
 		seq_printf(m, "  CSI2_INT_STATUS_EXT     = 0x%08x\n",
 			   readl(b + SENINF_CSI2_INT_STATUS_EXT));
+		seq_printf(m, "  CSI2_DPHY_SYNC          = 0x%08x\n",
+			   readl(b + SENINF_CSI2_DPHY_SYNC));
 	}
 
 	for (i = 0; i < priv->conf->nb_muxes; i++) {
