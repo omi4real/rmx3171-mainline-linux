@@ -147,6 +147,12 @@ MODULE_PARM_DESC(csi_ck_sel_2, "TOP_PHY_SENINF_CTL_CSI*.CK_SEL_2 override (-1 = 
 static bool post_rst;
 module_param(post_rst, bool, 0644);
 MODULE_PARM_DESC(post_rst, "pulse SENINF_CTRL_CSI2_SW_RST after sensor stream-on (default: false)");
+static bool top_ctrl_lp_clr;
+module_param(top_ctrl_lp_clr, bool, 0644);
+MODULE_PARM_DESC(top_ctrl_lp_clr, "clear SENINF_TOP_CTRL BIT(31) on start (default: false)");
+static int data_term;
+module_param(data_term, int, 0644);
+MODULE_PARM_DESC(data_term, "CSI2 DATA_TERM_PARAMETER in LNRD_TIMING[7:0] (default: 0)");
 static int ch0_csi_port = -1;
 module_param(ch0_csi_port, int, 0644);
 MODULE_PARM_DESC(ch0_csi_port, "Override channel 0 CSI port (-1 = DT, 0 = CSI0/SENINF1, 1 = CSI1/SENINF3, 2 = CSI2/SENINF5, 3 = CSI2/SENINF4)");
@@ -176,6 +182,7 @@ struct mtk_seninf_format_info {
  * struct mtk_seninf_input - SENINF input block
  * @pad: DT port number
  * @seninf_id: SENINF hardware instance ID
+ * @ch_idx: Bound output channel index (UINT_MAX if unassigned)
  * @base: Memory mapped I/O based address
  * @seninf: Back pointer to the mtk_seninf
  * @phy: PHY connected to the input
@@ -195,6 +202,7 @@ struct mtk_seninf_format_info {
 struct mtk_seninf_input {
 	enum mtk_seninf_port pad;
 	enum mtk_seninf_id seninf_id;
+	unsigned int ch_idx;
 	void __iomem *base;
 	struct mtk_seninf *seninf;
 
@@ -236,8 +244,9 @@ struct mtk_seninf_mux {
 
 /**
  * struct mtk_seninf_channel - Per-channel 2-pad V4L2 subdevice
- * @id: Channel index (maps 1:1 to input id and mux id)
+ * @id: Channel index (maps 1:1 to output mux id)
  * @seninf: Back pointer to top-level mtk_seninf
+ * @input: Assigned SENINF input routed to this channel
  * @subdev: 2-pad V4L2 subdevice (pad 0 sink, pad 1 source)
  * @pads: Media pads for this channel
  * @used: True if DT has an endpoint on this channel
@@ -246,6 +255,7 @@ struct mtk_seninf_mux {
 struct mtk_seninf_channel {
 	unsigned int id;
 	struct mtk_seninf *seninf;
+	struct mtk_seninf_input *input;
 	struct v4l2_subdev subdev;
 	struct media_pad pads[SENINF_CH_NUM_PADS];
 	bool used;
@@ -748,9 +758,10 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	mtk_seninf_input_write(input, SENINF_CSI2_DI_CTRL_EXT, 0);
 
 	/* Settle delay */
-	mtk_seninf_input_update(input, SENINF_CSI2_LNRD_TIMING,
-				DATA_SETTLE_PARAMETER,
-				mtk_seninf_get_settle_delay());
+	mtk_seninf_input_write(input, SENINF_CSI2_LNRD_TIMING,
+			       FIELD_PREP(SENINF_CSI2_LNRD_TIMING_DATA_SETTLE_PARAMETER,
+					  mtk_seninf_get_settle_delay()) |
+			       clamp_t(u32, data_term, 0, 0xff));
 
 	/* CSI2 control */
 	val = mtk_seninf_input_read(input, SENINF_CSI2_CTL);
@@ -1071,9 +1082,9 @@ static bool mtk_seninf_apply_csi_override(struct mtk_seninf *priv,
 	enum mtk_seninf_id target_seninf;
 	int override;
 
-	if (input->pad == CSI_PORT_0)
+	if (input->ch_idx == 0)
 		override = ch0_csi_port;
-	else if (input->pad == CSI_PORT_1)
+	else if (input->ch_idx == 1)
 		override = ch1_csi_port;
 	else
 		return false;
@@ -1111,7 +1122,7 @@ static bool mtk_seninf_apply_csi_override(struct mtk_seninf *priv,
 	input->csi2_override_active = true;
 
 	dev_info(priv->dev, "override ch%u -> csi%u seninf%u\n",
-		 input->pad, target_port, target_seninf + 1);
+		 input->ch_idx, target_port, target_seninf + 1);
 
 	mutex_lock(&priv->lock);
 	mtk_seninf_setup_top_phy_port(priv, target_port, input->bus.clock_lane);
@@ -1132,9 +1143,10 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 
 		mutex_lock(&priv->lock);
 		val = mtk_seninf_read(priv, SENINF_TOP_CTRL);
-		val &= ~(SENINF_TOP_CTRL_MUX_LP_MODE |
-			 SENINF_TOP_CTRL_SENINF_PCLK_EN |
+		val &= ~(SENINF_TOP_CTRL_SENINF_PCLK_EN |
 			 SENINF_TOP_CTRL_SENINF2_PCLK_EN);
+		if (top_ctrl_lp_clr)
+			val &= ~SENINF_TOP_CTRL_MUX_LP_MODE;
 		mtk_seninf_write(priv, SENINF_TOP_CTRL, val);
 		mutex_unlock(&priv->lock);
 	}
@@ -1236,7 +1248,15 @@ static void mtk_seninf_stop(struct mtk_seninf_input *input,
 static void mtk_seninf_log_csi2_state(struct mtk_seninf_input *input,
 				      const char *phase)
 {
-	dev_info(input->seninf->dev,
+	struct mtk_seninf *priv = input->seninf;
+	u32 phy_reg = SENINF_TOP_PHY_SENINF_CTL_CSI0;
+
+	if (input->seninf_id == SENINF_3)
+		phy_reg = SENINF_TOP_PHY_SENINF_CTL_CSI1;
+	else if (input->seninf_id >= SENINF_4)
+		phy_reg = SENINF_TOP_PHY_SENINF_CTL_CSI2;
+
+	dev_info(priv->dev,
 		 "seninf%u %s: ctl=%08x tim=%08x int=%08x/%08x lnrc=%02x lnrd=%08x hsrx=%08x dbg=%08x fln=%08x\n",
 		 input->seninf_id + 1, phase,
 		 mtk_seninf_input_read(input, SENINF_CSI2_CTL),
@@ -1248,6 +1268,17 @@ static void mtk_seninf_log_csi2_state(struct mtk_seninf_input *input,
 		 mtk_seninf_input_read(input, SENINF_CSI2_HSRX_DBG),
 		 mtk_seninf_input_read(input, SENINF_CSI2_DBG_PORT),
 		 mtk_seninf_input_read(input, SENINF_CSI2_FRAME_LINE_NUM));
+	dev_info(priv->dev,
+		 "seninf%u %s: top=%08x phy=%08x con24=%08x mode=%08x sync=%08x resync=%08x spare0=%08x det2=%08x\n",
+		 input->seninf_id + 1, phase,
+		 mtk_seninf_read(priv, SENINF_TOP_CTRL),
+		 mtk_seninf_read(priv, phy_reg),
+		 mtk_seninf_input_read(input, MIPI_RX_CON24_CSI0),
+		 mtk_seninf_input_read(input, SENINF_CSI2_MODE),
+		 mtk_seninf_input_read(input, SENINF_CSI2_DPHY_SYNC),
+		 mtk_seninf_input_read(input, SENINF_CSI2_RESYNC_MERGE_CTL),
+		 mtk_seninf_input_read(input, SENINF_CSI2_SPARE0),
+		 mtk_seninf_input_read(input, SENINF_CSI2_DETECT_DBG2));
 }
 
 static int seninf_enable_streams(struct v4l2_subdev *sd,
@@ -1265,14 +1296,15 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 	if (pad != SENINF_CH_PAD_SOURCE)
 		return -EINVAL;
 
-	if (ch->id >= priv->conf->nb_inputs)
+	if (ch->id >= priv->conf->nb_outputs)
 		return -ENOLINK;
 
-	input = &priv->inputs[ch->id];
+	input = ch->input;
 	mux = &priv->muxes[ch->id];
-	source = input->source_sd;
-	if (!source || !input->source_pad || !input->base)
+	if (!input || !input->source_sd || !input->source_pad || !input->base)
 		return -ENOLINK;
+
+	source = input->source_sd;
 
 	ret = pm_runtime_resume_and_get(priv->dev);
 	if (ret < 0) {
@@ -1341,11 +1373,14 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 	if (pad != SENINF_CH_PAD_SOURCE)
 		return -EINVAL;
 
-	if (ch->id >= priv->conf->nb_inputs)
+	if (ch->id >= priv->conf->nb_outputs)
 		return -ENOLINK;
 
-	input = &priv->inputs[ch->id];
+	input = ch->input;
 	mux = &priv->muxes[ch->id];
+	if (!input)
+		return -ENOLINK;
+
 	source = input->source_sd;
 
 	if (source && input->source_pad) {
@@ -1602,25 +1637,28 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
 		goto out;
 	}
 
-	if (port < priv->conf->nb_outputs)
-		priv->channels[port].used = true;
-
 	input = &priv->inputs[port];
 
 	input->pad = port;
+	input->ch_idx = UINT_MAX;
 	input->seninf_id = priv->conf->port_to_seninf_id[port];
 	input->base = priv->base + 0x1000 * input->seninf_id;
 	input->seninf = priv;
 
 	input->bus = vep.bus.mipi_csi2;
 
-	input->phy = devm_phy_get(dev, phy_names[port]);
-	if (IS_ERR(input->phy)) {
-		dev_err(dev, "failed to get phy: %ld\n", PTR_ERR(input->phy));
-		ret = PTR_ERR(input->phy);
-		goto out;
+	if (priv->phy[port]) {
+		input->phy = priv->phy[port];
+	} else {
+		input->phy = devm_phy_get(dev, phy_names[port]);
+		if (IS_ERR(input->phy)) {
+			dev_err(dev, "failed to get phy: %ld\n",
+				PTR_ERR(input->phy));
+			ret = PTR_ERR(input->phy);
+			goto out;
+		}
+		priv->phy[port] = input->phy;
 	}
-	priv->phy[port] = input->phy;
 	input->phy_mode = SENINF_PHY_MODE_4D1C;
 
 	asd->input = input;
@@ -1652,7 +1690,7 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 		struct mtk_seninf_input *input = asd->input;
 		int src_pad;
 
-		ch_idx = asd->port;
+		ch_idx = input->ch_idx;
 		if (ch_idx >= priv->conf->nb_outputs ||
 		    !priv->channels[ch_idx].registered)
 			return -EINVAL;
@@ -1733,7 +1771,7 @@ static int mtk_seninf_v4l2_async_register(struct mtk_seninf *priv)
 {
 	const struct mtk_seninf_conf *conf = priv->conf;
 	struct device *dev = priv->dev;
-	unsigned int i;
+	unsigned int i, j;
 	int ret;
 
 	v4l2_async_nf_init(&priv->notifier, &priv->v4l2_dev);
@@ -1745,6 +1783,36 @@ static int mtk_seninf_v4l2_async_register(struct mtk_seninf *priv)
 			dev_err(dev,
 				"Failed to parse endpoint at port %u: %d\n",
 				i, ret);
+			goto err_clean_notififer;
+		}
+	}
+
+	/* Pass 1: preserve 1:1 port-to-channel affinity where output exists. */
+	for (i = 0; i < conf->nb_inputs; ++i) {
+		if (!priv->inputs[i].base)
+			continue;
+		if (i < conf->nb_outputs && priv->channels[i].used &&
+		    !priv->channels[i].input) {
+			priv->channels[i].input = &priv->inputs[i];
+			priv->inputs[i].ch_idx = i;
+		}
+	}
+
+	/* Pass 2: bind remaining inputs (e.g. CSI2/port@2) to free channels. */
+	for (i = 0; i < conf->nb_inputs; ++i) {
+		if (!priv->inputs[i].base || priv->inputs[i].ch_idx != UINT_MAX)
+			continue;
+		for (j = 0; j < conf->nb_outputs; ++j) {
+			if (priv->channels[j].used && !priv->channels[j].input) {
+				priv->channels[j].input = &priv->inputs[i];
+				priv->inputs[i].ch_idx = j;
+				break;
+			}
+		}
+		if (priv->inputs[i].ch_idx == UINT_MAX) {
+			dev_err(dev, "No free output channel for input port %u\n",
+				i);
+			ret = -EINVAL;
 			goto err_clean_notififer;
 		}
 	}
@@ -1909,8 +1977,12 @@ static int seninf_regs_show(struct seq_file *m, void *unused)
 			   readl(b + SENINF_CSI2_INT_EN_EXT));
 		seq_printf(m, "  CSI2_INT_STATUS_EXT     = 0x%08x\n",
 			   readl(b + SENINF_CSI2_INT_STATUS_EXT));
+		seq_printf(m, "  CSI2_MODE               = 0x%08x\n",
+			   readl(b + SENINF_CSI2_MODE));
 		seq_printf(m, "  CSI2_DPHY_SYNC          = 0x%08x\n",
 			   readl(b + SENINF_CSI2_DPHY_SYNC));
+		seq_printf(m, "  CSI2_DETECT_DBG2        = 0x%08x\n",
+			   readl(b + SENINF_CSI2_DETECT_DBG2));
 	}
 
 	for (i = 0; i < priv->conf->nb_muxes; i++) {
@@ -1976,6 +2048,7 @@ static const struct dev_pm_ops runtime_pm_ops = {
 static int seninf_probe(struct platform_device *pdev)
 {
 	static const char * const clk_names[] = { "camsys", "top_mux" };
+	static const char * const phy_names[] = { "csi0", "csi1", "csi2" };
 	struct device *dev = &pdev->dev;
 	struct mtk_seninf *priv;
 	unsigned int i;
@@ -2013,10 +2086,13 @@ static int seninf_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(priv->camtm_clk),
 				     "Failed to get camtm clock\n");
 
-	priv->phy[CSI_PORT_2] = devm_phy_optional_get(dev, "csi2");
-	if (IS_ERR(priv->phy[CSI_PORT_2]))
-		return dev_err_probe(dev, PTR_ERR(priv->phy[CSI_PORT_2]),
-				     "Failed to get csi2 phy\n");
+	for (i = 0; i < ARRAY_SIZE(phy_names); ++i) {
+		priv->phy[i] = devm_phy_optional_get(dev, phy_names[i]);
+		if (IS_ERR(priv->phy[i]))
+			return dev_err_probe(dev, PTR_ERR(priv->phy[i]),
+					     "Failed to get %s phy\n",
+					     phy_names[i]);
+	}
 
 	for (i = 0; i < priv->conf->nb_muxes; ++i) {
 		struct mtk_seninf_mux *mux = &priv->muxes[i];

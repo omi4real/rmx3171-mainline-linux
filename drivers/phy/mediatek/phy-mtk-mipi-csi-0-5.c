@@ -30,12 +30,15 @@ struct mtk_mipi_csi_conf {
 	bool set_csi_en;
 };
 
-static bool eq_os_cal = true;
+static bool eq_os_cal;
 module_param(eq_os_cal, bool, 0644);
-MODULE_PARM_DESC(eq_os_cal, "run analog EQ offset calibration on power on (default: true)");
+MODULE_PARM_DESC(eq_os_cal, "run analog EQ offset calibration on power on (default: false)");
 static bool byteck_inv = true;
 module_param(byteck_inv, bool, 0644);
 MODULE_PARM_DESC(byteck_inv, "invert MIPI RX byte clock in ANAA8 (default: true)");
+static int hsrt_code = -1;
+module_param(hsrt_code, int, 0644);
+MODULE_PARM_DESC(hsrt_code, "program HSRT termination code 0..31 on all lanes (-1 = hw/efuse default)");
 
 struct mtk_mipi_cdphy_port {
 	struct device *dev;
@@ -249,6 +252,18 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA24_CSIXA, RG_CSIXA_RESERVE, 0x40);
 	mtk_phy_update_field(base + MIPI_RX_WRAPPER80_CSIXA, CSR_CSI_RST_MODE, 0);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_WRAPPER80_CSIXA, CSR_CSI_RST_MODE, 0);
+
+	if (hsrt_code >= 0) {
+		u32 c = clamp_t(u32, hsrt_code, 0, 0x1f);
+		u32 ana08 = c | (c << 8) | (c << 16) | (c << 24);
+		u32 ana0c = c | (c << 8);
+
+		writel(ana08, base + MIPI_RX_ANA08_CSIXA);
+		writel(ana0c, base + MIPI_RX_ANA0C_CSIXA);
+		writel(ana08, base + CSIXB_OFFSET + MIPI_RX_ANA08_CSIXA);
+		writel(ana0c, base + CSIXB_OFFSET + MIPI_RX_ANA0C_CSIXA);
+	}
+
 	/* ANA power on */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 1);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 1);
@@ -272,6 +287,26 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 		port->eq_os_cal_done = true;
 	} else {
 		port->eq_os_cal_done = false;
+	}
+
+	for (unsigned int i = 0; i < 2; i++) {
+		void __iomem *b = base + i * CSIXB_OFFSET;
+
+		dev_info(port->dev,
+			 "csi_%c: 00=%08x 04=%08x 08=%08x 0c=%08x 10=%08x 18=%08x 1c=%08x 24=%08x 48=%08x w80=%08x a4=%08x a8=%08x\n",
+			 i ? 'b' : 'a',
+			 readl(b + MIPI_RX_ANA00_CSIXA),
+			 readl(b + MIPI_RX_ANA04_CSIXA),
+			 readl(b + MIPI_RX_ANA08_CSIXA),
+			 readl(b + MIPI_RX_ANA0C_CSIXA),
+			 readl(b + MIPI_RX_ANA10_CSIXA),
+			 readl(b + MIPI_RX_ANA18_CSIXA),
+			 readl(b + MIPI_RX_ANA1C_CSIXA),
+			 readl(b + MIPI_RX_ANA24_CSIXA),
+			 readl(b + MIPI_RX_ANA48_CSIXA),
+			 readl(b + MIPI_RX_WRAPPER80_CSIXA),
+			 readl(b + MIPI_RX_ANAA4_CSIXA),
+			 readl(b + MIPI_RX_ANAA8_CSIXA));
 	}
 
 	port->powered = true;

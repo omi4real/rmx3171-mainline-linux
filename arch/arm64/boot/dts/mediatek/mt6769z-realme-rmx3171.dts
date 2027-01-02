@@ -712,7 +712,7 @@
 
 		port {
 			ov13b10_out: endpoint {
-				remote-endpoint = <&seninf_in0_ep>;
+				remote-endpoint = <&seninf_in2_ep>;
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <560000000>;
 			};
@@ -724,7 +724,7 @@
 	status = "okay";
 };
 
-&seninf_in0_ep {
+&seninf_in2_ep {
 	remote-endpoint = <&ov13b10_out>;
 	/* MediaTek 4D1C physical lane map (MIPI_RX_CON24 = 0xc9) */
 	clock-lanes = <2>;
