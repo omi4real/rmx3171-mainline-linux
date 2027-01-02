@@ -345,6 +345,11 @@ static int s5k4h7_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(s5k4h7->regmap, S5K4H7_REG_VTS,
 				mode->height + ctrl->val, NULL);
 		break;
+	case V4L2_CID_HBLANK:
+	case V4L2_CID_LINK_FREQ:
+	case V4L2_CID_PIXEL_RATE:
+		ret = 0;
+		break;
 	default:
 		ret = -EINVAL;
 		break;

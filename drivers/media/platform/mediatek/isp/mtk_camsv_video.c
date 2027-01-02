@@ -430,8 +430,7 @@ static int mtk_cam_vb2_buf_prepare(struct vb2_buffer *vb)
 		vb2_set_plane_payload(vb, i, size);
 	}
 
-	if (!buf->daddr)
-		buf->daddr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	buf->daddr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
 	return 0;
 }
@@ -539,8 +538,7 @@ fail_no_stream:
 fail_pm_put:
 	mtk_camsv_cmos_vf_hw_disable(cam);
 	mtk_cam_vb2_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
-	pm_runtime_mark_last_busy(cam->dev);
-	pm_runtime_put_autosuspend(cam->dev);
+	pm_runtime_put_sync_suspend(cam->dev);
 	mtk_camsv_scratch_free(cam);
 
 	return ret;
@@ -564,8 +562,7 @@ static void mtk_cam_vb2_stop_streaming(struct vb2_queue *vq)
 
 	video_device_pipeline_stop(&vdev->vdev);
 
-	pm_runtime_mark_last_busy(cam->dev);
-	pm_runtime_put_autosuspend(cam->dev);
+	pm_runtime_put_sync_suspend(cam->dev);
 	mtk_camsv_scratch_free(cam);
 }
 

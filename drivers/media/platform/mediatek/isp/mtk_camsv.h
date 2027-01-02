@@ -127,14 +127,20 @@ struct mtk_cam_dev {
 	spinlock_t buf_list_lock;
 	struct list_head buf_list;
 
-	/* no-FBC (MT8183) buffer tracking, protected by buf_list_lock */
+	/* no-FBC (MT8183) / ISP4 FBC (MT6768) buffer tracking, protected by buf_list_lock */
 	struct mtk_cam_dev_buffer *cur;
+	struct mtk_cam_dev_buffer *hw_slots[2];
+	unsigned int hw_num_slots;
+	bool hw_active;
+	unsigned int err_burst;
 	void *scratch_va;
 	dma_addr_t scratch_dma;
 	size_t scratch_size;
 
 	/* debug counters */
 	u32 irq_cnt;
+	u32 sof_cnt;
+	u32 hw_done_cnt;
 	u32 done_cnt;
 	u32 err_cnt;
 	u32 scratch_cnt;
@@ -149,6 +155,7 @@ struct mtk_cam_dev {
  * @module_en: module enable
  * @imgo_con: dma control register value
  * @imgo_con2: dma control register 2 value
+ * @imgo_con3: dma control register 3 value (ISP4)
  * @imgo_xsize: IMGO XSIZE register offset (from the IMGO window)
  * @imgo_ysize: IMGO YSIZE register offset
  * @imgo_stride: IMGO STRIDE register offset
@@ -157,12 +164,15 @@ struct mtk_cam_dev {
  * @has_fbc: single-register IMGO FBC at top+0x1c (MT8365); without it the
  *	driver re-programs IMGO_BASE_ADDR per frame and parks the DMA on a
  *	scratch buffer when no user buffer is queued (MT8183)
+ * @pak_reversed: MT8183 PAK encoding (0=RAW8 .. 3=RAW14)
+ * @is_isp4: MT6768 ISP4 single-window layout with FBC address enqueue ring
  */
 struct mtk_cam_conf {
 	u32 tg_sen_mode;
 	u32 module_en;
 	u32 imgo_con;
 	u32 imgo_con2;
+	u32 imgo_con3;
 	u32 imgo_xsize;
 	u32 imgo_ysize;
 	u32 imgo_stride;
@@ -170,6 +180,7 @@ struct mtk_cam_conf {
 	u32 imgo_con2_reg;
 	bool has_fbc;
 	bool pak_reversed;	/* MT8183: PAK 0=RAW8 .. 3=RAW14 (MT8365: 0=RAW14 .. 3=RAW8) */
+	bool is_isp4;
 };
 
 int mtk_cam_dev_init(struct mtk_cam_dev *cam_dev);

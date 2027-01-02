@@ -102,10 +102,12 @@ enum mtk_seninf_format_flag {
  * @nb_inputs: Number of SENINF inputs
  * @nb_muxes: Number of SENINF MUX (FIFO) instances
  * @nb_outputs: Number of outputs (to CAM and CAMSV instances)
- * @two_pixel_mode: MUX PIX_SEL 2-pixel (MT8365) vs 1-pixel mode
+ * @two_pixel_mode: MUX PIX_SEL 2-pixel (MT8365/MT6768) vs 1-pixel mode
  * @set_ck_sel_2: Force PHY_SENINF_CTL_CSI0.CK_SEL_2 = 2
  * @cam_mux_8365: Hard-wire CAM2 <- mux0 and CAM3 <- mux1 (MT8365)
  * @init_top_ctrl: Initialize TOP_CTRL pixel clock enables
+ * @csi2_spare0_hq: Write 0xfffffffe to SENINF_CSI2_SPARE0 instead of clearing bit 0
+ * @hs_trail: Value for SENINF_CSI2_HS_TRAIL parameter
  * @port_to_seninf_id: Mapping table from DT port to SENINF input ID
  */
 struct mtk_seninf_conf {
@@ -113,10 +115,12 @@ struct mtk_seninf_conf {
 	u8 nb_inputs;
 	u8 nb_muxes;
 	u8 nb_outputs;
-	bool two_pixel_mode;	/* MUX PIX_SEL 2-pixel (MT8365) vs 1-pixel */
+	bool two_pixel_mode;	/* MUX PIX_SEL 2-pixel (MT8365/MT6768) vs 1-pixel */
 	bool set_ck_sel_2;	/* force PHY_SENINF_CTL_CSI0.CK_SEL_2 = 2 */
 	bool cam_mux_8365;	/* CAM2 <- mux0, CAM3 <- mux1 hard-wired */
 	bool init_top_ctrl;	/* TOP_CTRL resets to MUX_LP_MODE, pixel clocks off */
+	bool csi2_spare0_hq;	/* MT8365/MT8183 write 0xfffffffe to CSI2_SPARE0 */
+	u8 hs_trail;		/* SENINF_CSI2_HS_TRAIL value */
 	const u8 *port_to_seninf_id;	/* DT port -> SENINF input id */
 };
 
@@ -151,7 +155,7 @@ struct mtk_seninf_format_info {
 
 /**
  * struct mtk_seninf_input - SENINF input block
- * @pad: DT port and media entity pad number
+ * @pad: DT port number
  * @seninf_id: SENINF hardware instance ID
  * @base: Memory mapped I/O based address
  * @seninf: Back pointer to the mtk_seninf
@@ -183,7 +187,7 @@ struct mtk_seninf_input {
 
 /**
  * struct mtk_seninf_mux - SENINF MUX channel
- * @pad: DT port and media entity pad number
+ * @pad: DT port number
  * @mux_id: MUX hardware instance ID
  * @base: Memory mapped I/O based address
  * @seninf: Back pointer to the mtk_seninf
@@ -195,19 +199,40 @@ struct mtk_seninf_mux {
 	struct mtk_seninf *seninf;
 };
 
+#define SENINF_CH_PAD_SINK	0
+#define SENINF_CH_PAD_SOURCE	1
+#define SENINF_CH_NUM_PADS	2
+
+/**
+ * struct mtk_seninf_channel - Per-channel 2-pad V4L2 subdevice
+ * @id: Channel index (maps 1:1 to input id and mux id)
+ * @seninf: Back pointer to top-level mtk_seninf
+ * @subdev: 2-pad V4L2 subdevice (pad 0 sink, pad 1 source)
+ * @pads: Media pads for this channel
+ * @used: True if DT has an endpoint on this channel
+ * @registered: True if subdev has been registered with v4l2_dev
+ */
+struct mtk_seninf_channel {
+	unsigned int id;
+	struct mtk_seninf *seninf;
+	struct v4l2_subdev subdev;
+	struct media_pad pads[SENINF_CH_NUM_PADS];
+	bool used;
+	bool registered;
+};
+
 /**
  * struct mtk_seninf - Top-level SENINF device
  * @dev: The (platform) device
+ * @lock: Serializes shared TOP_CTRL / TOP_MUX_CTRL register updates
  * @phy: PHYs at the SENINF inputs
  * @num_clks: Number of clocks in the clks array
  * @clks: Clocks
  * @base: Memory mapped I/O base address
  * @media_dev: Media controller device
  * @v4l2_dev: V4L2 device
- * @subdev: V4L2 subdevice
- * @pads: Media entity pads
  * @notifier: V4L2 async notifier for source subdevs
- * @ctrl_handler: V4L2 controls handler
+ * @channels: Per-channel 2-pad subdevs for unambiguous routing
  * @inputs: Array of SENINF inputs
  * @muxes: Array of MUXes
  * @conf: Model-specific SENINF parameters
@@ -215,6 +240,7 @@ struct mtk_seninf_mux {
  */
 struct mtk_seninf {
 	struct device *dev;
+	struct mutex lock;
 	struct phy *phy[5];
 	unsigned int num_clks;
 	struct clk_bulk_data *clks;
@@ -222,11 +248,9 @@ struct mtk_seninf {
 
 	struct media_device media_dev;
 	struct v4l2_device v4l2_dev;
-	struct v4l2_subdev subdev;
-	struct media_pad pads[SENINF_MAX_NUM_PADS];
 	struct v4l2_async_notifier notifier;
-	struct v4l2_ctrl_handler ctrl_handler;
 
+	struct mtk_seninf_channel channels[SENINF_MAX_NUM_OUTPUTS];
 	struct mtk_seninf_input inputs[SENINF_MAX_NUM_INPUTS];
 	struct mtk_seninf_mux muxes[SENINF_MAX_NUM_MUXES];
 
@@ -234,9 +258,10 @@ struct mtk_seninf {
 	struct dentry *dbg;
 };
 
-inline struct mtk_seninf *sd_to_mtk_seninf(struct v4l2_subdev *sd)
+static inline struct mtk_seninf_channel *
+sd_to_mtk_seninf_ch(struct v4l2_subdev *sd)
 {
-	return container_of(sd, struct mtk_seninf, subdev);
+	return container_of(sd, struct mtk_seninf_channel, subdev);
 }
 
 static inline bool mtk_seninf_pad_is_sink(struct mtk_seninf *priv,
@@ -579,17 +604,15 @@ static void mtk_seninf_input_setup_csi2_rx(struct mtk_seninf_input *input)
 }
 
 static s64 mtk_seninf_get_clk_divider(struct mtk_seninf_input *input,
-				      int pad_num, u8 bpp,
-				      unsigned int num_data_lanes)
+				      u8 bpp, unsigned int num_data_lanes)
 {
-	struct media_entity *entity = &input->seninf->subdev.entity;
-	struct media_pad *pad;
 	s64 link_frequency;
 	u64 pixel_clock, rate, div;
 
-	pad = media_pad_remote_pad_first(&entity->pads[pad_num]);
+	if (!input->source_pad)
+		return 0;
 
-	link_frequency = v4l2_get_link_freq(pad, bpp,
+	link_frequency = v4l2_get_link_freq(input->source_pad, bpp,
 					    num_data_lanes * 2);
 	if (link_frequency <= 0)
 		return 0;
@@ -611,13 +634,14 @@ static s64 mtk_seninf_get_clk_divider(struct mtk_seninf_input *input,
 static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 				       struct v4l2_subdev_state *state)
 {
+	const struct mtk_seninf_conf *conf = input->seninf->conf;
 	const struct mtk_seninf_format_info *fmtinfo;
 	const struct v4l2_mbus_framefmt *format;
 	unsigned int num_data_lanes = input->bus.num_data_lanes;
 	unsigned int val = 0;
 	s64 clock_count;
 
-	format = v4l2_subdev_state_get_format(state, input->pad, 0);
+	format = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SINK);
 	fmtinfo = mtk_seninf_format_info(format->code);
 
 	/* Configure timestamp */
@@ -636,8 +660,7 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	 */
 	mtk_seninf_input_write(input, SENINF_TG1_PH_CNT, 0x0);
 
-	clock_count = mtk_seninf_get_clk_divider(input, input->pad,
-						 fmtinfo->bpp,
+	clock_count = mtk_seninf_get_clk_divider(input, fmtinfo->bpp,
 						 num_data_lanes);
 
 	clock_count = FIELD_PREP(SENINF_TG1_SEN_CK_CLKCNT, clock_count) | 0x1;
@@ -687,14 +710,22 @@ static void mtk_seninf_input_setup_csi2(struct mtk_seninf_input *input,
 	mtk_seninf_input_update(input, SENINF_CSI2_CTL, HSRX_DET_EN, 0);
 	mtk_seninf_input_update(input, SENINF_CSI2_CTL, HS_TRAIL_EN, 1);
 	mtk_seninf_input_update(input, SENINF_CSI2_HS_TRAIL, HS_TRAIL_PARAMETER,
-				SENINF_HS_TRAIL_PARAMETER);
+				conf->hs_trail);
 
 	/* Set debug port to output packet number */
 	mtk_seninf_input_update(input, SENINF_CSI2_DGB_SEL, DEBUG_EN, 1);
 	mtk_seninf_input_update(input, SENINF_CSI2_DGB_SEL, DEBUG_SEL, 0x1a);
 
-	/* HQ */
-	mtk_seninf_input_write(input, SENINF_CSI2_SPARE0, 0xfffffffe);
+	if (conf->csi2_spare0_hq)
+		mtk_seninf_input_write(input, SENINF_CSI2_SPARE0, 0xfffffffe);
+	else
+		mtk_seninf_input_write(input, SENINF_CSI2_SPARE0,
+				       mtk_seninf_input_read(input, SENINF_CSI2_SPARE0) & ~BIT(0));
+
+	/* Enable and clear all CSI2 interrupts so that the status latches */
+	mtk_seninf_input_write(input, SENINF_CSI2_INT_EN, 0xffffffff);
+	mtk_seninf_input_write(input, SENINF_CSI2_INT_STATUS, 0xffffffff);
+	mtk_seninf_input_write(input, SENINF_CSI2_INT_EN_EXT, 0x1f);
 
 	/* Reset the CSI2 to commit changes */
 	mtk_seninf_input_update(input, SENINF_CTRL, CSI2_SW_RST, 1);
@@ -715,7 +746,7 @@ static void mtk_seninf_mux_setup(struct mtk_seninf_mux *mux,
 	unsigned int val;
 	u32 rst_mask;
 
-	format = v4l2_subdev_state_get_format(state, input->pad, 0);
+	format = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SINK);
 	fmtinfo = mtk_seninf_format_info(format->code);
 
 	/* Enable mux */
@@ -822,7 +853,7 @@ static void mtk_seninf_test_pattern(struct mtk_seninf_input *input,
 {
 	const struct v4l2_mbus_framefmt *format;
 
-	format = v4l2_subdev_state_get_format(state, input->pad, 0);
+	format = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SINK);
 
 	/* Sequence from the ChromeOS MT8183 driver (TEST_GEN_PATTERN). */
 	mtk_seninf_input_update(input, SENINF_CTRL, SENINF_SRC_SEL, 1);
@@ -917,10 +948,14 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 	int ret;
 
 	if (priv->conf->init_top_ctrl) {
-		/* As the ChromeOS MT8183 driver: SENINF_PCLK_EN | SENINF2_PCLK_EN. */
-		mtk_seninf_write(priv, SENINF_TOP_CTRL,
-				 SENINF_TOP_CTRL_SENINF_PCLK_EN |
-				 SENINF_TOP_CTRL_SENINF2_PCLK_EN);
+		u32 val;
+
+		mutex_lock(&priv->lock);
+		val = mtk_seninf_read(priv, SENINF_TOP_CTRL);
+		val |= SENINF_TOP_CTRL_SENINF_PCLK_EN |
+		       SENINF_TOP_CTRL_SENINF2_PCLK_EN;
+		mtk_seninf_write(priv, SENINF_TOP_CTRL, val);
+		mutex_unlock(&priv->lock);
 	}
 
 	ret = phy_power_on(input->phy);
@@ -935,7 +970,9 @@ static int mtk_seninf_start(struct mtk_seninf *priv,
 	mtk_seninf_input_setup_csi2(input, state);
 
 	mtk_seninf_mux_setup(mux, input, state);
+	mutex_lock(&priv->lock);
 	mtk_seninf_top_mux_setup(priv, input->seninf_id, mux);
+	mutex_unlock(&priv->lock);
 
 	if (test_pattern)
 		mtk_seninf_test_pattern(input, mux, state);
@@ -973,31 +1010,24 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
 {
-	struct mtk_seninf *priv = sd_to_mtk_seninf(sd);
+	struct mtk_seninf_channel *ch = sd_to_mtk_seninf_ch(sd);
+	struct mtk_seninf *priv = ch->seninf;
 	struct mtk_seninf_input *input;
 	struct mtk_seninf_mux *mux;
 	struct v4l2_subdev *source;
-	u32 sink_pad;
 	int ret;
 
-	/* Stream control can only operate on source pads. */
-	if (pad < priv->conf->nb_inputs ||
-	    pad >= priv->conf->nb_inputs + priv->conf->nb_outputs)
+	/* Stream control can only operate on source pad 1. */
+	if (pad != SENINF_CH_PAD_SOURCE)
 		return -EINVAL;
 
-	/* Locate the SENINF input and MUX for the source pad. */
-	ret = v4l2_subdev_routing_find_opposite_end(&state->routing, pad,
-						    0, &sink_pad, NULL);
-	if (ret) {
-		dev_dbg(priv->dev, "No sink pad routed to source pad %u\n",
-			pad);
-		return ret;
-	}
+	if (ch->id >= priv->conf->nb_inputs)
+		return -ENOLINK;
 
-	input = &priv->inputs[sink_pad];
-	mux = &priv->muxes[pad - priv->conf->nb_inputs];
+	input = &priv->inputs[ch->id];
+	mux = &priv->muxes[ch->id];
 	source = input->source_sd;
-	if (!source || !input->source_pad)
+	if (!source || !input->source_pad || !input->base)
 		return -ENOLINK;
 
 	ret = pm_runtime_resume_and_get(priv->dev);
@@ -1023,7 +1053,7 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 err_no_stream:
 	mtk_seninf_stop(input, mux);
 err_pm_put:
-	pm_runtime_put_sync(priv->dev);
+	pm_runtime_put_sync_suspend(priv->dev);
 
 	return ret;
 }
@@ -1032,29 +1062,22 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state, u32 pad,
 				  u64 streams_mask)
 {
-	struct mtk_seninf *priv = sd_to_mtk_seninf(sd);
+	struct mtk_seninf_channel *ch = sd_to_mtk_seninf_ch(sd);
+	struct mtk_seninf *priv = ch->seninf;
 	struct mtk_seninf_input *input;
 	struct mtk_seninf_mux *mux;
 	struct v4l2_subdev *source;
-	u32 sink_pad;
 	int ret = 0;
 
-	/* Stream control can only operate on source pads. */
-	if (pad < priv->conf->nb_inputs ||
-	    pad >= priv->conf->nb_inputs + priv->conf->nb_outputs)
+	/* Stream control can only operate on source pad 1. */
+	if (pad != SENINF_CH_PAD_SOURCE)
 		return -EINVAL;
 
-	/* Locate the SENINF input. */
-	ret = v4l2_subdev_routing_find_opposite_end(&state->routing, pad,
-						    0, &sink_pad, NULL);
-	if (ret) {
-		dev_dbg(priv->dev, "No sink pad routed to source pad %u\n",
-			pad);
-		return ret;
-	}
+	if (ch->id >= priv->conf->nb_inputs)
+		return -ENOLINK;
 
-	input = &priv->inputs[sink_pad];
-	mux = &priv->muxes[pad - priv->conf->nb_inputs];
+	input = &priv->inputs[ch->id];
+	mux = &priv->muxes[ch->id];
 	source = input->source_sd;
 
 	if (source && input->source_pad) {
@@ -1067,7 +1090,7 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 	}
 
 	mtk_seninf_stop(input, mux);
-	pm_runtime_put_sync(priv->dev);
+	pm_runtime_put_sync_suspend(priv->dev);
 	return ret;
 }
 
@@ -1082,50 +1105,20 @@ static const struct v4l2_mbus_framefmt mtk_seninf_default_fmt = {
 	.quantization = V4L2_QUANTIZATION_DEFAULT,
 };
 
-static int __seninf_set_routing(struct v4l2_subdev *sd,
-				struct v4l2_subdev_state *state,
-				struct v4l2_subdev_krouting *routing)
-{
-	int ret;
-
-	ret = v4l2_subdev_routing_validate(sd, routing,
-					   V4L2_SUBDEV_ROUTING_ONLY_1_TO_1);
-	if (ret)
-		return ret;
-
-	return v4l2_subdev_set_routing_with_fmt(sd, state, routing,
-						&mtk_seninf_default_fmt);
-}
-
 static int seninf_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
-	struct mtk_seninf *priv = sd_to_mtk_seninf(sd);
-	struct v4l2_subdev_route routes[SENINF_MAX_NUM_OUTPUTS] = { };
-	struct v4l2_subdev_krouting routing = {
-		.routes = routes,
-		.num_routes = priv->conf->nb_outputs,
-	};
-	unsigned int i;
+	struct v4l2_mbus_framefmt *fmt;
 
-	/*
-	 * Initialize one route for supported source pads.
-	 * It is a single route from the first sink pad to the source pad,
-	 * while on SENINF 5.0 the routing table will map sink pads to source
-	 * pads connected to CAMSV 1:1 (skipping the first two source pads
-	 * connected to the CAM instances).
-	 */
-	for (i = 0; i < routing.num_routes; i++) {
-		struct v4l2_subdev_route *route = &routes[i];
+	fmt = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SINK);
+	if (fmt)
+		*fmt = mtk_seninf_default_fmt;
 
-		route->sink_pad = i;
-		route->sink_stream = 0;
-		route->source_pad = priv->conf->nb_inputs + i;
-		route->source_stream = 0;
-		route->flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE;
-	}
+	fmt = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SOURCE);
+	if (fmt)
+		*fmt = mtk_seninf_default_fmt;
 
-	return __seninf_set_routing(sd, state, &routing);
+	return 0;
 }
 
 static int seninf_enum_mbus_code(struct v4l2_subdev *sd,
@@ -1133,14 +1126,13 @@ static int seninf_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
 	const struct mtk_seninf_format_info *fmtinfo;
-	struct mtk_seninf *priv = sd_to_mtk_seninf(sd);
 
 	if (code->index >= ARRAY_SIZE(mtk_seninf_formats))
 		return -EINVAL;
 
 	fmtinfo = &mtk_seninf_formats[code->index];
 	if (fmtinfo->flags & MTK_SENINF_FORMAT_INPUT_ONLY &&
-	    mtk_seninf_pad_is_source(priv, code->pad))
+	    code->pad == SENINF_CH_PAD_SOURCE)
 		return -EINVAL;
 
 	code->code = fmtinfo->code;
@@ -1153,16 +1145,8 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 			  struct v4l2_subdev_state *state,
 			  struct v4l2_subdev_format *fmt)
 {
-	struct mtk_seninf *priv = sd_to_mtk_seninf(sd);
 	const struct mtk_seninf_format_info *fmtinfo;
 	struct v4l2_mbus_framefmt *format;
-
-	/*
-	 * TODO (?): We should disallow setting formats on the source pad
-	 * completely, as the SENINF can't perform any processing. This would
-	 * however break usage of the test pattern generator, as there would be
-	 * no way to configure formats at all when no active input is selected.
-	 */
 
 	/*
 	 * Default to the first format if the requested media bus code isn't
@@ -1178,18 +1162,17 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 	fmt->format.field = V4L2_FIELD_NONE;
 
 	/* Store the format. */
-	format = v4l2_subdev_state_get_format(state, fmt->pad, fmt->stream);
+	format = v4l2_subdev_state_get_format(state, fmt->pad);
 	if (!format)
 		return -EINVAL;
 
 	*format = fmt->format;
 
-	if (mtk_seninf_pad_is_source(priv, fmt->pad))
+	if (fmt->pad == SENINF_CH_PAD_SOURCE)
 		return 0;
 
-	/* Propagate the format to the corresponding source pad. */
-	format = v4l2_subdev_state_get_opposite_stream_format(state, fmt->pad,
-							      fmt->stream);
+	/* Propagate the format from sink pad 0 to source pad 1. */
+	format = v4l2_subdev_state_get_format(state, SENINF_CH_PAD_SOURCE);
 	if (!format)
 		return -EINVAL;
 
@@ -1199,14 +1182,6 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 		format->code = fmtinfo->uncompressed;
 
 	return 0;
-}
-
-static int seninf_set_routing(struct v4l2_subdev *sd,
-			      struct v4l2_subdev_state *state,
-			      enum v4l2_subdev_format_whence which,
-			      struct v4l2_subdev_krouting *routing)
-{
-	return __seninf_set_routing(sd, state, routing);
 }
 
 static const struct v4l2_subdev_core_ops seninf_subdev_core_ops = {
@@ -1219,7 +1194,6 @@ static const struct v4l2_subdev_pad_ops seninf_subdev_pad_ops = {
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = seninf_set_fmt,
 	.link_validate = v4l2_subdev_link_validate_default,
-	.set_routing = seninf_set_routing,
 	.enable_streams = seninf_enable_streams,
 	.disable_streams = seninf_disable_streams,
 };
@@ -1238,71 +1212,69 @@ static const struct v4l2_subdev_internal_ops seninf_subdev_internal_ops = {
  */
 
 static const struct media_entity_operations seninf_media_ops = {
-	.get_fwnode_pad = v4l2_subdev_get_fwnode_pad_1_to_1,
 	.link_validate = v4l2_subdev_link_validate,
-	.has_pad_interdep = v4l2_subdev_has_pad_interdep,
 };
 
-static int seninf_subdev_init(struct mtk_seninf *priv)
+static int seninf_channel_subdev_init(struct mtk_seninf *priv, unsigned int id)
 {
-	const unsigned int num_pads = priv->conf->nb_outputs
-		+ priv->conf->nb_inputs;
-	struct v4l2_subdev *sd = &priv->subdev;
-	struct media_pad *pads = priv->pads;
+	struct mtk_seninf_channel *ch = &priv->channels[id];
+	struct v4l2_subdev *sd = &ch->subdev;
 	struct device *dev = priv->dev;
-	unsigned int i;
 	int ret;
 
-	/* Initialize the entity. */
-	for (i = 0; i < priv->conf->nb_inputs; i++)
-		pads[i].flags = MEDIA_PAD_FL_SINK;
-	for ( ; i < num_pads; i++)
-		pads[i].flags = MEDIA_PAD_FL_SOURCE;
+	ch->id = id;
+	ch->seninf = priv;
+	ch->pads[SENINF_CH_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
+	ch->pads[SENINF_CH_PAD_SOURCE].flags = MEDIA_PAD_FL_SOURCE;
 
-	ret = media_entity_pads_init(&priv->subdev.entity, num_pads, pads);
+	ret = media_entity_pads_init(&sd->entity, SENINF_CH_NUM_PADS, ch->pads);
 	if (ret)
 		return ret;
 
-	/* Initialize the subdev and its controls. */
 	v4l2_subdev_init(sd, &seninf_subdev_ops);
 	sd->internal_ops = &seninf_subdev_internal_ops;
-	sd->dev = priv->dev;
-	/* needed by v4l2_create_fwnode_links_to_pad() for the camsv links */
-	sd->fwnode = dev_fwnode(priv->dev);
+	sd->dev = dev;
 	sd->entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
 	sd->entity.ops = &seninf_media_ops;
-	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS |
-		V4L2_SUBDEV_FL_STREAMS;
-	strscpy(sd->name, dev_name(priv->dev), sizeof(sd->name));
-	v4l2_set_subdevdata(sd, priv);
+	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
+	snprintf(sd->name, sizeof(sd->name), "%s-%u", dev_name(dev), id);
+	v4l2_set_subdevdata(sd, ch);
 
 	ret = v4l2_device_register_subdev(&priv->v4l2_dev, sd);
 	if (ret) {
-		dev_err_probe(dev, ret, "Failed to register subdev\n");
-		goto err_subdev;
+		dev_err_probe(dev, ret, "Failed to register channel %u subdev\n", id);
+		goto err_media;
 	}
 
 	ret = v4l2_subdev_init_finalize(sd);
 	if (ret)
-		goto err_free_handler;
+		goto err_unreg;
 
+	ch->registered = true;
 	return 0;
 
-err_free_handler:
-	v4l2_ctrl_handler_free(&priv->ctrl_handler);
-err_subdev:
-	v4l2_subdev_cleanup(sd);
+err_unreg:
+	v4l2_device_unregister_subdev(sd);
+err_media:
 	media_entity_cleanup(&sd->entity);
 	return ret;
 }
 
-static void seninf_subdev_cleanup(struct mtk_seninf *priv)
+static void seninf_channels_cleanup(struct mtk_seninf *priv)
 {
-	struct v4l2_subdev *sd = &priv->subdev;
+	unsigned int i;
 
-	v4l2_ctrl_handler_free(&priv->ctrl_handler);
-	v4l2_subdev_cleanup(sd);
-	media_entity_cleanup(&sd->entity);
+	for (i = 0; i < priv->conf->nb_outputs; i++) {
+		struct mtk_seninf_channel *ch = &priv->channels[i];
+
+		if (!ch->registered)
+			continue;
+
+		v4l2_device_unregister_subdev(&ch->subdev);
+		v4l2_subdev_cleanup(&ch->subdev);
+		media_entity_cleanup(&ch->subdev.entity);
+		ch->registered = false;
+	}
 }
 
 /* -----------------------------------------------------------------------------
@@ -1325,7 +1297,7 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
 	struct mtk_seninf_input *input;
 	struct mtk_seninf_async_subdev *asd;
 	struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
-	unsigned int port;
+	unsigned int port, ch_idx;
 	int ret;
 
 	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), id, 0, 0);
@@ -1333,6 +1305,10 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
 		return 0;
 
 	fwnode = fwnode_graph_get_remote_endpoint(ep);
+	if (!fwnode) {
+		ret = 0;
+		goto out;
+	}
 	ret = v4l2_fwnode_endpoint_parse(ep, &vep);
 	if (ret) {
 		dev_err(dev, "Failed to parse %p fw\n", to_of_node(fwnode));
@@ -1351,9 +1327,15 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
 	asd->port = port;
 
 	if (mtk_seninf_pad_is_source(priv, port)) {
+		ch_idx = port - priv->conf->nb_inputs;
+		if (ch_idx < priv->conf->nb_outputs)
+			priv->channels[ch_idx].used = true;
 		ret = 0;
 		goto out;
 	}
+
+	if (port < priv->conf->nb_outputs)
+		priv->channels[port].used = true;
 
 	input = &priv->inputs[port];
 
@@ -1390,7 +1372,9 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 					       notifier);
 	struct mtk_seninf_async_subdev *asd =
 		container_of(asc, struct mtk_seninf_async_subdev, asc);
+	struct mtk_seninf_channel *ch;
 	struct device_link *link;
+	unsigned int ch_idx;
 	int ret;
 
 	dev_dbg(priv->dev, "%s bound to SENINF port %u\n", sd->entity.name,
@@ -1398,7 +1382,13 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 
 	if (mtk_seninf_pad_is_sink(priv, asd->port)) {
 		struct mtk_seninf_input *input = asd->input;
-		struct media_pad *source_pad;
+		int src_pad;
+
+		ch_idx = asd->port;
+		if (ch_idx >= priv->conf->nb_outputs ||
+		    !priv->channels[ch_idx].registered)
+			return -EINVAL;
+		ch = &priv->channels[ch_idx];
 
 		link = device_link_add(priv->dev, sd->dev,
 				       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
@@ -1409,20 +1399,29 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 			return -EINVAL;
 		}
 
-		ret = v4l2_create_fwnode_links_to_pad(sd,
-						      &priv->pads[input->pad],
-						      MEDIA_LNK_FL_IMMUTABLE |
-						      MEDIA_LNK_FL_ENABLED);
+		src_pad = media_entity_get_fwnode_pad(&sd->entity,
+						      asc->match.fwnode,
+						      MEDIA_PAD_FL_SOURCE);
+		if (src_pad < 0)
+			src_pad = 0;
 
-		source_pad = media_pad_remote_pad_unique(&priv->pads[input->pad]);
-		if (IS_ERR(source_pad)) {
-			dev_err(priv->dev, "No connected sensor pad\n");
-			return PTR_ERR(source_pad);
-		}
+		ret = media_create_pad_link(&sd->entity, src_pad,
+					    &ch->subdev.entity,
+					    SENINF_CH_PAD_SINK,
+					    MEDIA_LNK_FL_IMMUTABLE |
+					    MEDIA_LNK_FL_ENABLED);
+		if (ret)
+			return ret;
 
-		input->source_pad = source_pad;
+		input->source_pad = &sd->entity.pads[src_pad];
 		input->source_sd = sd;
 	} else {
+		ch_idx = asd->port - priv->conf->nb_inputs;
+		if (ch_idx >= priv->conf->nb_outputs ||
+		    !priv->channels[ch_idx].registered)
+			return -EINVAL;
+		ch = &priv->channels[ch_idx];
+
 		link = device_link_add(sd->dev, priv->dev,
 				       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
 		if (!link) {
@@ -1432,10 +1431,11 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 			return -EINVAL;
 		}
 
-		ret = v4l2_create_fwnode_links_to_pad(&priv->subdev,
-						      &sd->entity.pads[0],
-						      MEDIA_LNK_FL_IMMUTABLE |
-						      MEDIA_LNK_FL_ENABLED);
+		ret = media_create_pad_link(&ch->subdev.entity,
+					    SENINF_CH_PAD_SOURCE,
+					    &sd->entity, 0,
+					    MEDIA_LNK_FL_IMMUTABLE |
+					    MEDIA_LNK_FL_ENABLED);
 	}
 
 	if (ret) {
@@ -1488,14 +1488,25 @@ static int mtk_seninf_v4l2_async_register(struct mtk_seninf *priv)
 		}
 	}
 
+	for (i = 0; i < conf->nb_outputs; ++i) {
+		if (!priv->channels[i].used)
+			continue;
+
+		ret = seninf_channel_subdev_init(priv, i);
+		if (ret)
+			goto err_clean_channels;
+	}
+
 	priv->notifier.ops = &mtk_seninf_async_ops;
 	ret = v4l2_async_nf_register(&priv->notifier);
 	if (ret) {
 		dev_err(dev, "Failed to register async notifier: %d\n", ret);
-		goto err_clean_notififer;
+		goto err_clean_channels;
 	}
 	return 0;
 
+err_clean_channels:
+	seninf_channels_cleanup(priv);
 err_clean_notififer:
 	v4l2_async_nf_cleanup(&priv->notifier);
 
@@ -1528,17 +1539,12 @@ static int mtk_seninf_v4l2_register(struct mtk_seninf *priv)
 		goto err_clean_media;
 	}
 
-	 /* Initialize and register the SENINF subdev. */
-	ret = seninf_subdev_init(priv);
-	if (ret)
-		goto err_unreg_v4l2;
-
-	/* Set up async device */
+	/* Set up async device and per-channel subdevs */
 	ret = mtk_seninf_v4l2_async_register(priv);
 	if (ret) {
 		dev_err_probe(dev, ret,
 			      "Failed to register v4l2 async notifier\n");
-		goto err_subdev_cleanup;
+		goto err_unreg_v4l2;
 	}
 
 	/* Register media device */
@@ -1552,8 +1558,8 @@ static int mtk_seninf_v4l2_register(struct mtk_seninf *priv)
 
 err_unreg_notifier:
 	v4l2_async_nf_unregister(&priv->notifier);
-err_subdev_cleanup:
-	seninf_subdev_cleanup(priv);
+	v4l2_async_nf_cleanup(&priv->notifier);
+	seninf_channels_cleanup(priv);
 err_unreg_v4l2:
 	v4l2_device_unregister(&priv->v4l2_dev);
 err_clean_media:
@@ -1648,6 +1654,7 @@ static int seninf_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->conf = device_get_match_data(dev);
+	mutex_init(&priv->lock);
 
 	dev_set_drvdata(dev, priv);
 	priv->dev = dev;
@@ -1698,8 +1705,7 @@ static void seninf_remove(struct platform_device *pdev)
 	media_device_cleanup(&priv->media_dev);
 	v4l2_async_nf_unregister(&priv->notifier);
 	v4l2_async_nf_cleanup(&priv->notifier);
-	v4l2_device_unregister_subdev(&priv->subdev);
-	seninf_subdev_cleanup(priv);
+	seninf_channels_cleanup(priv);
 	v4l2_device_unregister(&priv->v4l2_dev);
 }
 
@@ -1711,6 +1717,8 @@ static const struct mtk_seninf_conf seninf_8365_conf = {
 	.two_pixel_mode = true,
 	.set_ck_sel_2 = true,
 	.cam_mux_8365 = true,
+	.csi2_spare0_hq = true,
+	.hs_trail = 0x8,
 	.port_to_seninf_id = port_to_seninf_id_mt8183,
 };
 
@@ -1721,6 +1729,8 @@ static const struct mtk_seninf_conf seninf_8183_conf = {
 	.nb_muxes = 8,
 	.nb_outputs = 4,
 	.init_top_ctrl = true,
+	.csi2_spare0_hq = true,
+	.hs_trail = 0x8,
 	.port_to_seninf_id = port_to_seninf_id_mt8183,
 };
 
@@ -1730,7 +1740,10 @@ static const struct mtk_seninf_conf seninf_6768_conf = {
 	.nb_inputs = 4,
 	.nb_muxes = 4,
 	.nb_outputs = 4,
+	.two_pixel_mode = true,
 	.init_top_ctrl = true,
+	.csi2_spare0_hq = false,
+	.hs_trail = 0x1b,
 	.port_to_seninf_id = port_to_seninf_id_mt6768,
 };
 

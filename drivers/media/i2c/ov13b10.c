@@ -133,7 +133,6 @@ struct ov13b10_mode {
 
 /* 4208x3120 needs 1120Mbps/lane, 4 lanes */
 static const struct ov13b10_reg mipi_data_rate_1120mbps[] = {
-	{0x0103, 0x01},
 	{0x0303, 0x04},
 	{0x0305, 0xaf},
 	{0x0321, 0x00},
@@ -1055,6 +1054,10 @@ static int ov13b10_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VFLIP:
 		ov13b10_set_ctrl_vflip(ov13b, ctrl->val);
 		break;
+	case V4L2_CID_HBLANK:
+	case V4L2_CID_LINK_FREQ:
+	case V4L2_CID_PIXEL_RATE:
+		break;
 	default:
 		dev_info(ov13b->dev,
 			 "ctrl(id:0x%x,val:0x%x) is not handled\n",
@@ -1326,6 +1329,7 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 			__func__);
 		return ret;
 	}
+	usleep_range(10000, 11000);
 
 	link_freq_index = ov13b->cur_mode->link_freq_index;
 	reg_list = &link_freq_configs[link_freq_index].reg_list;
@@ -1335,6 +1339,15 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 		return ret;
 	}
 
+	/* Apply default values of current mode */
+	reg_list = &ov13b->cur_mode->reg_list;
+	ret = ov13b10_write_reg_list(ov13b, reg_list);
+	if (ret) {
+		dev_err(ov13b->dev, "%s failed to set mode\n", __func__);
+		return ret;
+	}
+
+	/* Apply 24 MHz PLL override after mode table (which writes 0x0305=0xaf) */
 	if (ov13b->xclk_freq == OV13B10_EXT_CLK_24MHZ) {
 		struct ov13b10_reg_list pll_24mhz = {
 			.num_of_regs = ARRAY_SIZE(ov13b10_pll_24mhz_regs),
@@ -1347,14 +1360,6 @@ static int ov13b10_start_streaming(struct ov13b10 *ov13b)
 				__func__);
 			return ret;
 		}
-	}
-
-	/* Apply default values of current mode */
-	reg_list = &ov13b->cur_mode->reg_list;
-	ret = ov13b10_write_reg_list(ov13b, reg_list);
-	if (ret) {
-		dev_err(ov13b->dev, "%s failed to set mode\n", __func__);
-		return ret;
 	}
 
 	/* Apply customized values from user */

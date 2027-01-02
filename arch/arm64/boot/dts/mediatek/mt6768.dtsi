@@ -2250,10 +2250,10 @@
 				reg = <0 0x11c10000 0 0x2000>;
 				clocks = <&mipi_rx_csi0a CLK_MIPI0A_CSR_CSI_EN_0A>,
 					 <&mipi_rx_csi0b CLK_MIPI0B_CSR_CSI_EN_0B>,
-					 <&apmixedsys CLK_APMIXED_MIPIC0_26M>;
+					 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
+					 <&apmixedsys CLK_APMIXED_MIPIC1_26M>;
 				num-lanes = <4>;
-				phy-type = <PHY_TYPE_DPHY>;
-				#phy-cells = <0>;
+				#phy-cells = <1>;
 			};
 
 			mipi_csi1: phy@11c12000 {
@@ -2261,6 +2261,7 @@
 				reg = <0 0x11c12000 0 0x2000>;
 				clocks = <&mipi_rx_csi1a CLK_MIPI1A_CSR_CSI_EN_1A>,
 					 <&mipi_rx_csi1b CLK_MIPI1B_CSR_CSI_EN_1B>,
+					 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
 					 <&apmixedsys CLK_APMIXED_MIPIC1_26M>;
 				num-lanes = <4>;
 				phy-type = <PHY_TYPE_DPHY>;
@@ -2272,6 +2273,7 @@
 				reg = <0 0x11c14000 0 0x2000>;
 				clocks = <&mipi_rx_csi2a CLK_MIPI2A_CSR_CSI_EN_2A>,
 					 <&mipi_rx_csi2b CLK_MIPI2B_CSR_CSI_EN_2B>,
+					 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
 					 <&apmixedsys CLK_APMIXED_MIPIC1_26M>;
 				num-lanes = <4>;
 				phy-type = <PHY_TYPE_DPHY>;
@@ -2833,8 +2835,10 @@
 			clocks = <&camsys CLK_CAM_SENINF>,
 				 <&topckgen CLK_TOP_SENINF_SEL>;
 			clock-names = "camsys", "top_mux";
+			assigned-clocks = <&topckgen CLK_TOP_SENINF_SEL>;
+			assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL1_D2>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_CAM>;
-			phys = <&mipi_csi0>, <&mipi_csi1>, <&mipi_csi2>;
+			phys = <&mipi_csi0 PHY_TYPE_DPHY>, <&mipi_csi1>, <&mipi_csi2>;
 			phy-names = "csi0", "csi1", "csi2";
 			status = "disabled";
 
@@ -2887,19 +2891,21 @@
 		};
 
 		/*
-		 * MT6768 CAMSV windows verified against stock camera_isp.c and
-		 * Samsung ISP4: top = base+0x10, IMGO = base+0x220, TG = base+0x4f0.
+		 * MT6768 ISP4 CAMSV blocks (full 0x1000 window verified against
+		 * stock camera_isp.c). All three CAMSV clock gates are requested
+		 * together because CAMSV1 shares gate dependencies with CAMSV0.
 		 */
-		camsv0: camsv@1a050010 {
+		camsv0: camsv@1a050000 {
 			compatible = "mediatek,mt6768-camsv";
-			reg = <0 0x1a050010 0 0x40>,
-			      <0 0x1a050220 0 0x28>,
-			      <0 0x1a0504f0 0 0x90>;
+			reg = <0 0x1a050000 0 0x1000>;
 			interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&camsys CLK_CAM_CAM>,
 				 <&camsys CLK_CAMTG>,
-				 <&camsys CLK_CAMSV0>;
-			clock-names = "cam", "camtg", "camsv";
+				 <&camsys CLK_CAMSV0>,
+				 <&camsys CLK_CAMSV1>,
+				 <&camsys CLK_CAMSV2>;
+			clock-names = "cam", "camtg", "camsv0", "camsv1", "camsv2";
+			mediatek,larb = <&larb3>;
 			iommus = <&iommu M4U_PORT_CAM_IMGO>,
 				 <&iommu M4U_PORT_CAM_SOC0>,
 				 <&iommu M4U_PORT_CAM_SOC1>,
@@ -2919,16 +2925,17 @@
 			};
 		};
 
-		camsv1: camsv@1a051010 {
+		camsv1: camsv@1a051000 {
 			compatible = "mediatek,mt6768-camsv";
-			reg = <0 0x1a051010 0 0x40>,
-			      <0 0x1a051220 0 0x28>,
-			      <0 0x1a0514f0 0 0x90>;
+			reg = <0 0x1a051000 0 0x1000>;
 			interrupts = <GIC_SPI 259 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&camsys CLK_CAM_CAM>,
 				 <&camsys CLK_CAMTG>,
-				 <&camsys CLK_CAMSV1>;
-			clock-names = "cam", "camtg", "camsv";
+				 <&camsys CLK_CAMSV0>,
+				 <&camsys CLK_CAMSV1>,
+				 <&camsys CLK_CAMSV2>;
+			clock-names = "cam", "camtg", "camsv0", "camsv1", "camsv2";
+			mediatek,larb = <&larb3>;
 			iommus = <&iommu M4U_PORT_CAM_IMGO>,
 				 <&iommu M4U_PORT_CAM_SOC0>,
 				 <&iommu M4U_PORT_CAM_SOC1>,
@@ -2948,16 +2955,17 @@
 			};
 		};
 
-		camsv2: camsv@1a052010 {
+		camsv2: camsv@1a052000 {
 			compatible = "mediatek,mt6768-camsv";
-			reg = <0 0x1a052010 0 0x40>,
-			      <0 0x1a052220 0 0x28>,
-			      <0 0x1a0524f0 0 0x90>;
+			reg = <0 0x1a052000 0 0x1000>;
 			interrupts = <GIC_SPI 256 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&camsys CLK_CAM_CAM>,
 				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV0>,
+				 <&camsys CLK_CAMSV1>,
 				 <&camsys CLK_CAMSV2>;
-			clock-names = "cam", "camtg", "camsv";
+			clock-names = "cam", "camtg", "camsv0", "camsv1", "camsv2";
+			mediatek,larb = <&larb3>;
 			iommus = <&iommu M4U_PORT_CAM_IMGO>,
 				 <&iommu M4U_PORT_CAM_SOC0>,
 				 <&iommu M4U_PORT_CAM_SOC1>,

@@ -374,7 +374,7 @@ static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 
 static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	pm_runtime_put_autosuspend(sd->dev);
+	pm_runtime_put_sync_suspend(sd->dev);
 
 	return 0;
 }
@@ -481,6 +481,8 @@ static int dw9768_probe(struct i2c_client *client)
 			goto err_clean_entity;
 		}
 		pm_runtime_set_active(dev);
+	} else {
+		pm_runtime_set_suspended(dev);
 	}
 
 	pm_runtime_enable(dev);
@@ -490,8 +492,6 @@ static int dw9768_probe(struct i2c_client *client)
 		goto err_power_off;
 	}
 
-	pm_runtime_set_autosuspend_delay(dev, 1000);
-	pm_runtime_use_autosuspend(dev);
 	pm_runtime_idle(dev);
 
 	return 0;
@@ -520,8 +520,7 @@ static void dw9768_remove(struct i2c_client *client)
 	v4l2_ctrl_handler_free(&dw9768->ctrls);
 	media_entity_cleanup(&dw9768->sd.entity);
 	pm_runtime_disable(dev);
-	if ((is_acpi_node(dev_fwnode(dev)) && acpi_dev_state_d0(dev)) ||
-	    (is_of_node(dev_fwnode(dev)) && !IS_ENABLED(CONFIG_PM))) {
+	if (!pm_runtime_status_suspended(dev)) {
 		dw9768_runtime_suspend(dev);
 		pm_runtime_set_suspended(dev);
 	}
