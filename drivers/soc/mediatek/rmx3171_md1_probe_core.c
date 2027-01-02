@@ -17,6 +17,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/freezer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -30,6 +31,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/printk.h>
 #include <linux/random.h>
 #include <linux/regmap.h>
@@ -339,6 +341,8 @@
 #define P2_AT_POST_OK_DRAIN_MS		150U
 #define P2_AT_FINAL_DRAIN_MS		300U
 #define CCCI_STATUS_POLL_INTERVAL_MS	15000U
+#define CCIF_WAKE_EVENT_MS		2000U
+#define CCIF_AT_URC_WAKE_EVENT_MS	5000U
 #define WWAN_AT_FRAG_LEN		3568U
 #define WWAN_AT_EARLY_RXQ_MAX		64U
 #define PERSIST_OTHER_LOG_LIMIT		32U
@@ -496,6 +500,7 @@ struct p1b_s2_ctx {
 	atomic_t ccif0_ex_irq_cnt;
 	atomic_t ccif0_ex_spurious_cnt;
 	atomic_t wdt_irq_cnt;
+	atomic_t wakeup_armed;
 	bool irq_unlimited;
 };
 
@@ -631,7 +636,10 @@ struct rmx3171_md1_session {
 	u8 *rx_buf;
 	u8 *at_tx_buf;
 	atomic_t kthread_stopping;
+	atomic_t reset_poll_timer;
 	bool persist_wwan;
+	bool wakeup_inited;
+	bool irq_ccif0_wake_enabled;
 	bool at_open;
 	bool at_closing;
 	bool status_poll_pending;
@@ -1397,6 +1405,8 @@ static irqreturn_t p1b_s2_ccif0_isr(int irq, void *data)
 		atomic_set(&ctx->ccif0_spurious_cnt, 0);
 		atomic_or(lo, &ctx->ccif_rx_mask);
 		writel(lo, ctx->ap_ccif0 + APCCIF_ACK);
+		if (atomic_read(&ctx->wakeup_armed) && ctx->dev)
+			pm_wakeup_event(ctx->dev, CCIF_WAKE_EVENT_MS);
 		complete(&ctx->ev_comp);
 	} else {
 		if (atomic_inc_return(&ctx->ccif0_spurious_cnt) >=
@@ -1422,6 +1432,8 @@ static irqreturn_t p1b_s2_ccif0_ex_isr(int irq, void *data)
 		atomic_or(hi, &ctx->ccif_ex_mask);
 		atomic_or(hi, &ctx->ccif_rx_mask);
 		writel(hi, ctx->ap_ccif0 + APCCIF_ACK);
+		if (atomic_read(&ctx->wakeup_armed) && ctx->dev)
+			pm_wakeup_event(ctx->dev, CCIF_WAKE_EVENT_MS);
 		complete(&ctx->ev_comp);
 	} else {
 		if (atomic_inc_return(&ctx->ccif0_ex_spurious_cnt) >=
@@ -4471,6 +4483,27 @@ static void md1_wwan_deliver_at_rx(struct rmx3171_md1_session *s,
 }
 #endif
 
+static bool md1_is_wake_at_urc(const u8 *payload, u32 plen)
+{
+	char buf[257];
+	u32 copy_len = min_t(u32, plen, sizeof(buf) - 1U);
+
+	if (!copy_len)
+		return false;
+
+	memcpy(buf, payload, copy_len);
+	buf[copy_len] = '\0';
+
+	return strnstr(buf, "RING", copy_len) ||
+	       strnstr(buf, "+CLIP:", copy_len) ||
+	       strnstr(buf, "+CRING:", copy_len) ||
+	       strnstr(buf, "+ECPI:", copy_len) ||
+	       strnstr(buf, "+CMTI:", copy_len) ||
+	       strnstr(buf, "+CMT:", copy_len) ||
+	       strnstr(buf, "+CBM:", copy_len) ||
+	       strnstr(buf, "+CDS:", copy_len);
+}
+
 static void md1_handle_at_rx(struct rmx3171_md1_session *s, const u8 *pkt,
 			     u32 pkt_len, u16 seq,
 			     const struct ccci_header *hdr)
@@ -4487,6 +4520,13 @@ static void md1_handle_at_rx(struct rmx3171_md1_session *s, const u8 *pkt,
 
 	s->at_rx_cnt++;
 	if (s->persist_wwan) {
+		if (s->wakeup_inited && md1_is_wake_at_urc(payload, plen)) {
+			pm_wakeup_event(s->dev, CCIF_AT_URC_WAKE_EVENT_MS);
+			dev_info_ratelimited(s->dev,
+					     "%s: wake-worthy AT URC received (len=%u); holding wakeup %ums\n",
+					     s->tag, plen,
+					     CCIF_AT_URC_WAKE_EVENT_MS);
+		}
 		dev_dbg(s->dev, "%s: +%ums AT RX[%u] seq=%u len=%u\n",
 			s->tag, elapsed_ms, s->at_rx_cnt, seq, plen);
 		md1_wwan_deliver_at_rx(s, payload, plen);
@@ -4679,6 +4719,13 @@ static void md1_session_teardown(struct rmx3171_md1_session *s,
 
 	if (!s)
 		return;
+
+	if (s->ctx)
+		atomic_set(&s->ctx->wakeup_armed, 0);
+	if (s->irq_ccif0_wake_enabled) {
+		disable_irq_wake(s->irq_ccif0);
+		s->irq_ccif0_wake_enabled = false;
+	}
 
 	if (s->irq_md_wdt_req) {
 		free_irq(s->irq_md_wdt, s->ctx);
@@ -5692,12 +5739,19 @@ out:
 }
 
 static void md1_service_ccif_tick(struct rmx3171_md1_session *s, u8 *rx_buf,
-				  size_t rx_buf_sz)
+				  size_t rx_buf_sz, bool freezable)
 {
 	u32 pending, ex_mask, wdt_cnt, live_rchnum, q;
 	unsigned int elapsed_ms;
 
-	wait_for_completion_timeout(&s->ctx->ev_comp, msecs_to_jiffies(20));
+	if (freezable) {
+		wait_for_completion_interruptible_timeout(&s->ctx->ev_comp,
+							   msecs_to_jiffies(20));
+		try_to_freeze();
+	} else {
+		wait_for_completion_timeout(&s->ctx->ev_comp,
+					    msecs_to_jiffies(20));
+	}
 	elapsed_ms = jiffies_to_msecs(jiffies - s->start_jiffies);
 	md1_session_poll_boot_stats(s);
 
@@ -5829,7 +5883,7 @@ static int run_stage6_p1b_s3(struct platform_device *pdev, bool run_at_probe)
 	/* Phase 1: Wait for HS2 on Q0 ch=0 (or D2H_SRAM fallback) */
 	deadline = jiffies + msecs_to_jiffies(hs2_ms);
 	while (time_before(jiffies, deadline)) {
-		md1_service_ccif_tick(s, rx_buf, 4096);
+		md1_service_ccif_tick(s, rx_buf, 4096, false);
 		if (s->hs2_received || s->early_fault)
 			break;
 	}
@@ -5844,7 +5898,7 @@ static int run_stage6_p1b_s3(struct platform_device *pdev, bool run_at_probe)
 		dev_info(s->dev, "%s: settling %ums to capture initial post-HS2 URCs...\n",
 			 s->tag, P2_AT_SETTLE_MS);
 		while (time_before(jiffies, settle_end) && !s->early_fault)
-			md1_service_ccif_tick(s, rx_buf, 4096);
+			md1_service_ccif_tick(s, rx_buf, 4096, false);
 
 		for (i = 0; i < ARRAY_SIZE(at_cmds) && !s->early_fault; i++) {
 			char cmd_disp[64];
@@ -5875,7 +5929,7 @@ static int run_stage6_p1b_s3(struct platform_device *pdev, bool run_at_probe)
 				       msecs_to_jiffies(P2_AT_CMD_TIMEOUT_MS);
 			while (time_before(jiffies, cmd_deadline) &&
 			       !s->early_fault) {
-				md1_service_ccif_tick(s, rx_buf, 4096);
+				md1_service_ccif_tick(s, rx_buf, 4096, false);
 				if (s->at_cmd_done &&
 				    !time_before(jiffies,
 						 s->at_cmd_done_jiffies +
@@ -5891,7 +5945,7 @@ static int run_stage6_p1b_s3(struct platform_device *pdev, bool run_at_probe)
 
 		drain_end = jiffies + msecs_to_jiffies(P2_AT_FINAL_DRAIN_MS);
 		while (time_before(jiffies, drain_end) && !s->early_fault)
-			md1_service_ccif_tick(s, rx_buf, 4096);
+			md1_service_ccif_tick(s, rx_buf, 4096, false);
 	}
 
 dump:
@@ -6047,6 +6101,7 @@ static int md1_ccif_kthread_fn(void *data)
 
 	dev_info(s->dev, "%s: background CCIF0 service kthread started (Q0-Q6 + 15s keepalive)\n",
 		 s->tag);
+	set_freezable();
 
 	while (!kthread_should_stop() && !atomic_read(&s->kthread_stopping)) {
 		if (READ_ONCE(s->early_fault)) {
@@ -6058,12 +6113,18 @@ static int md1_ccif_kthread_fn(void *data)
 					 s->tag);
 				md1_dump_smem_diag_summary(s, true);
 			}
-			wait_for_completion_timeout(&s->ctx->ev_comp,
-						    msecs_to_jiffies(100));
+			wait_for_completion_interruptible_timeout(&s->ctx->ev_comp,
+								   msecs_to_jiffies(100));
+			try_to_freeze();
 			continue;
 		}
 
-		md1_service_ccif_tick(s, s->rx_buf, 4096);
+		md1_service_ccif_tick(s, s->rx_buf, 4096, true);
+		if (atomic_xchg(&s->reset_poll_timer, 0)) {
+			s->status_poll_pending = false;
+			next_poll = jiffies +
+				    msecs_to_jiffies(CCCI_STATUS_POLL_INTERVAL_MS);
+		}
 
 		if (!READ_ONCE(s->early_fault) &&
 		    !time_before(jiffies, next_poll)) {
@@ -6158,6 +6219,11 @@ static void md1_persist_wwan_teardown(struct rmx3171_md1_session *s)
 	 *    and disable pm_runtime.
 	 */
 	md1_session_teardown(s, true);
+
+	if (s->wakeup_inited) {
+		device_init_wakeup(s->dev, false);
+		s->wakeup_inited = false;
+	}
 
 	kfree(s->at_tx_buf);
 	s->at_tx_buf = NULL;
@@ -6272,7 +6338,7 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 
 	deadline = jiffies + msecs_to_jiffies(hs2_ms);
 	while (time_before(jiffies, deadline)) {
-		md1_service_ccif_tick(s, s->rx_buf, 4096);
+		md1_service_ccif_tick(s, s->rx_buf, 4096, false);
 		if (s->hs2_received || READ_ONCE(s->early_fault))
 			break;
 	}
@@ -6327,6 +6393,10 @@ static int run_stage8_persist_wwan_at(struct platform_device *pdev)
 		if (ret)
 			goto err_teardown;
 	}
+
+	device_init_wakeup(s->dev, true);
+	s->wakeup_inited = true;
+	atomic_set(&s->ctx->wakeup_armed, 1);
 
 	platform_set_drvdata(pdev, s);
 	dev_info(s->dev, "%s: persistent WWAN AT port ready (Q5 TX=%u RX=%u, hs2=%ums, cldma=%u, aud=%u, ephemeral RAM shadow FS)\n",
@@ -6460,6 +6530,50 @@ static void rmx3171_md1_pd_remove(struct platform_device *pdev)
 	dev_info(&pdev->dev, "unbound cleanly\n");
 }
 
+static int rmx3171_md1_pd_suspend(struct device *dev)
+{
+	struct rmx3171_md1_session *s = dev_get_drvdata(dev);
+	int ret;
+
+	if (!s || !s->persist_wwan || !s->irq_ccif0_req ||
+	    READ_ONCE(s->early_fault))
+		return 0;
+
+	if (device_may_wakeup(dev) && !s->irq_ccif0_wake_enabled) {
+		ret = enable_irq_wake(s->irq_ccif0);
+		if (ret)
+			dev_warn(dev, "%s: enable_irq_wake(ap-ccif0=%d) failed: %d\n",
+				 s->tag, s->irq_ccif0, ret);
+		else
+			s->irq_ccif0_wake_enabled = true;
+	}
+
+	return 0;
+}
+
+static int rmx3171_md1_pd_resume(struct device *dev)
+{
+	struct rmx3171_md1_session *s = dev_get_drvdata(dev);
+
+	if (!s || !s->persist_wwan)
+		return 0;
+
+	if (s->irq_ccif0_wake_enabled) {
+		disable_irq_wake(s->irq_ccif0);
+		s->irq_ccif0_wake_enabled = false;
+	}
+
+	atomic_set(&s->reset_poll_timer, 1);
+	if (s->ctx)
+		complete(&s->ctx->ev_comp);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rmx3171_md1_pm_ops,
+				rmx3171_md1_pd_suspend,
+				rmx3171_md1_pd_resume);
+
 static const struct of_device_id rmx3171_md1_pd_of_match[] = {
 	{ .compatible = "mediatek,mt6768-mdcldma" },
 	{ }
@@ -6472,6 +6586,7 @@ static struct platform_driver rmx3171_md1_pd_driver = {
 	.driver = {
 		.name = "rmx3171-md1-probe",
 		.of_match_table = rmx3171_md1_pd_of_match,
+		.pm = pm_sleep_ptr(&rmx3171_md1_pm_ops),
 	},
 };
 
